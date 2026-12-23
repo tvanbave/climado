@@ -11,7 +11,7 @@ from custom_components.climado.coordinator import ClimadoCoordinator
 
 
 def setup_system(e, mode="off", equipment="", action="idle", aux="off"):
-    e.c._aux_entity = "switch.ecobee_aux"
+    e.c._aux_entity = e.bind_aux("ecobee_aux")
     e.entry.options["aux_heat_switch"] = "switch.ecobee_aux"
     attrs = dict(e.hass.states.get("climate.test").attributes)
     attrs.update(hvac_modes=["off", "cool", "heat", "heat_cool"], equipment_running=equipment,
@@ -204,14 +204,16 @@ async def test_storage_failure_prevents_mode_command(engine, monkeypatch):
     assert engine.c.system.pending is None
 
 
-async def test_windows_pause_cancels_persisted_manual_request(engine):
+async def test_windows_pause_supersedes_persisted_start_with_confirmed_stop(engine):
     setup_system(engine)
     engine.service.side_effect = None
     await engine.c.async_set_system_mode("heat", "gas")
     await engine.c.async_set_windows_open(True)
-    assert engine.c.system.pending is None
+    assert engine.c.system.pending["mode"] == "off"
     saved = await engine.c.system._store.async_load()
-    assert saved["pending"] is None
+    assert saved["pending"]["mode"] == "off"
+    assert saved["pending"]["owner"] == "windows"
+    assert engine.service.call_args.args[2]["hvac_mode"] == "off"
 
 
 async def test_failed_off_request_save_keeps_previous_pending_guard(engine, monkeypatch):

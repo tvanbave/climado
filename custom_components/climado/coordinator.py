@@ -34,34 +34,35 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from .advisory import heat_advisory
+from .alerts import HeatingAlerts
+from .auto_fuel import AutoFuel
+from .comfort import ComfortHistory
 from .const import (
     CONF_ALERTS_ENABLED,
+    CONF_AUTO_WINDOWS,
+    CONF_AUX_HEAT_SWITCH,
     CONF_AWAY_DELAY,
     CONF_AWAY_TEMP,
     CONF_BEDROOM_TEMP_SENSOR,
     CONF_CLIMATE_ENTITY,
-    CONF_LOCAL_FEEDBACK_ENTITY,
     CONF_COMFORT_HOME,
-    CONF_HEATING_ENABLED,
-    CONF_AUX_HEAT_SWITCH,
-    CONF_OUTDOOR_TEMP_SENSOR,
+    CONF_ELECTRICITY_PLAN,
+    CONF_HEAT_AWAY,
     CONF_HEAT_COST,
     CONF_HEAT_HOME,
+    CONF_HEAT_PREARRIVAL,
     CONF_HEAT_SLEEP,
     CONF_HEAT_SLEEP_ENABLED,
-    CONF_HEAT_AWAY,
     CONF_HEAT_VACATION,
-    CONF_HEAT_PREARRIVAL,
-    DEFAULT_HEAT_HOME,
-    DEFAULT_HEAT_SLEEP,
-    DEFAULT_HEAT_AWAY,
-    DEFAULT_HEAT_VACATION,
-    DEFAULT_HEAT_PREARRIVAL,
+    CONF_HEATING_ENABLED,
+    CONF_LOCAL_FEEDBACK_ENTITY,
     CONF_MAIN_TEMP_SENSOR,
     CONF_NIGHT_END,
     CONF_NIGHT_START,
     CONF_OCCUPANCY_ENTITIES,
     CONF_ONPEAK_COAST,
+    CONF_OUTDOOR_TEMP_SENSOR,
     CONF_PREARRIVAL_LEAD,
     CONF_PREARRIVAL_ONLY_IF_ABOVE,
     CONF_PREARRIVAL_TARGET,
@@ -69,19 +70,19 @@ from .const import (
     CONF_PRECOOL_LEAD,
     CONF_PRESENCE_ENTITIES,
     CONF_RATE_PLAN,
-    CONF_ELECTRICITY_PLAN,
     CONF_VACATION_TEMP,
-    CONF_WORKDAY_SENSOR,
-    CONF_AUTO_WINDOWS,
+    CONF_WINDOW_CLOSE_DELAY,
     CONF_WINDOW_CONTACTS,
     CONF_WINDOW_OPEN_DELAY,
-    CONF_WINDOW_CLOSE_DELAY,
-    DEFAULT_WINDOW_OPEN_DELAY,
-    DEFAULT_WINDOW_CLOSE_DELAY,
-    STRUCTURAL_KEYS,
+    CONF_WORKDAY_SENSOR,
     DEFAULT_AWAY_DELAY,
     DEFAULT_AWAY_TEMP,
     DEFAULT_COMFORT_HOME,
+    DEFAULT_HEAT_AWAY,
+    DEFAULT_HEAT_HOME,
+    DEFAULT_HEAT_PREARRIVAL,
+    DEFAULT_HEAT_SLEEP,
+    DEFAULT_HEAT_VACATION,
     DEFAULT_NIGHT_END,
     DEFAULT_NIGHT_START,
     DEFAULT_ONPEAK_COAST,
@@ -91,36 +92,51 @@ from .const import (
     DEFAULT_PRECOOL_DEPTH,
     DEFAULT_PRECOOL_LEAD,
     DEFAULT_VACATION_TEMP,
-    DEVICE_COOL_MAX,
-    DEVICE_COOL_MIN,
+    DEFAULT_WINDOW_CLOSE_DELAY,
+    DEFAULT_WINDOW_OPEN_DELAY,
     DOMAIN,
-    MODE_AWAY,
     MODE_AUTO,
+    MODE_AWAY,
     MODE_DISABLED,
     MODE_HOME,
     MODE_MANUAL_HOLD,
-    MODE_THERMOSTAT_PRESET,
     MODE_PREARRIVAL,
     MODE_SLEEP,
+    MODE_THERMOSTAT_PRESET,
     MODE_VACATION,
+    STRUCTURAL_KEYS,
 )
-from .rate import default_ulo_plan, default_tou_plan, electricity_price, plan_from_schedule, plan_to_dict, rate_offset
-from .windows import WindowsPause
-from .window_contacts import WindowContacts
-from .fuel import aux_selection, find_aux_entity, running_source, selected_source
-from .advisory import heat_advisory
-from .system import SystemControl
-from .auto_fuel import AutoFuel
+from .dispatch import EquipmentCalls
 from .feedback import ThermostatFeedback
-from .alerts import HeatingAlerts
-from .temperature import INDOOR_MAX_AGE, temperature_reading
+from .fuel import (
+    aux_selection,
+    find_aux_entity,
+    registry_key,
+    running_source,
+    selected_source,
+    valid_aux_entity,
+)
+from .rate import (
+    default_tou_plan,
+    default_ulo_plan,
+    electricity_price,
+    plan_from_schedule,
+    plan_to_dict,
+    rate_offset,
+)
+from .schedule import next_wall
+from .schedule import window_start as night_window_start
+from .system import OFF_TIME, SystemControl
+from .temperature import INDOOR_MAX_AGE, celsius_supported, temperature_reading
+from .window_contacts import WindowContacts
+from .windows import WindowsPause
 
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(minutes=15)
 _UNAVAILABLE = ("unknown", "unavailable", "", None)
-# Grace after our own write before external-change detection re-arms — covers
-# the ecobee integration's polling lag (state can trail a command by ~3 min).
+# Allow time for a cloud report after a comfort write. A confirmed command
+# immediately arms external-change detection.
 _MANUAL_GRACE = timedelta(minutes=5)
 _RETRY_DELAY = timedelta(minutes=1)
 
@@ -134,12 +150,6 @@ def _parse_time(value) -> time:
     return time(parts[0], parts[1], parts[2])
 
 
-def _in_window(now_t: time, start: time, end: time) -> bool:
-    if start <= end:
-        return start <= now_t < end
-    return now_t >= start or now_t < end  # crosses midnight
-
-
 class ClimadoCoordinator(DataUpdateCoordinator):
     """Evaluates climate state for one zone."""
 
@@ -148,6 +158,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             hass, _LOGGER, name=f"{DOMAIN}:{entry.title}", update_interval=SCAN_INTERVAL
         )
         self.entry = entry
+        self.closed = False
         self.enabled: bool = True
         self.vacation: bool = False
         self.manual_mode: str = MODE_AUTO
@@ -180,11 +191,13 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         self._hvac_context: tuple | None = None
         self._aux_entity = self.opt(CONF_AUX_HEAT_SWITCH)
         self._fuel_discovery_error = None
-        self.windows = WindowsPause(hass, self.opt(CONF_CLIMATE_ENTITY), entry.entry_id, self._aux_entity)
+        self.windows = WindowsPause(self, self.opt(CONF_CLIMATE_ENTITY), entry.entry_id, self._aux_entity)
+        self.thermostat_key = registry_key(hass, self.windows.climate_entity)
         self.window_contacts = WindowContacts()
         self._auto_windows_state = {"enabled": False, "status": "disabled"}
         self.feedback = ThermostatFeedback(self)
-        self.windows.request_refresh = self.feedback.request_refresh
+        self.comfort = ComfortHistory(self)
+        self.dispatch = EquipmentCalls(self)
         self.system = SystemControl(self)
         self.auto_fuel = AutoFuel(self)
         self.alerts = HeatingAlerts(self)
@@ -223,11 +236,11 @@ class ClimadoCoordinator(DataUpdateCoordinator):
     def _uses_sleep_schedule(self) -> bool:
         now = dt_util.now()
         return self.manual_mode == MODE_SLEEP or (
-            self.manual_mode == MODE_AUTO and _in_window(
-                now.time(),
+            self.manual_mode == MODE_AUTO and night_window_start(
+                now,
                 _parse_time(self.tune(CONF_NIGHT_START, DEFAULT_NIGHT_START)),
                 _parse_time(self.tune(CONF_NIGHT_END, DEFAULT_NIGHT_END)),
-            )
+            ) is not None
         )
 
     async def async_set_heating_tunable(self, key, value) -> None:
@@ -270,7 +283,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             self.tune(CONF_NIGHT_START, DEFAULT_NIGHT_START)
         )
         night_end = _parse_time(self.tune(CONF_NIGHT_END, DEFAULT_NIGHT_END))
-        is_night = _in_window(now.time(), night_start, night_end)
+        is_night = night_window_start(now, night_start, night_end) is not None
         if (mode == MODE_HOME and is_night) or (
             mode == MODE_SLEEP and not is_night
         ):
@@ -288,16 +301,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             boundary = _parse_time(self.tune(CONF_NIGHT_END, DEFAULT_NIGHT_END))
         else:
             return None
-        now = dt_util.now()
-        local = now.replace(
-            hour=boundary.hour,
-            minute=boundary.minute,
-            second=boundary.second,
-            microsecond=0,
-        )
-        if local <= now:
-            local += timedelta(days=1)
-        return dt_util.as_utc(local)
+        return next_wall(dt_util.now(), boundary)
 
     # ---- lifecycle ----
     def _runtime_context(self) -> dict:
@@ -313,12 +317,13 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 self._aux_entity = find_aux_entity(self.hass, self.opt(CONF_CLIMATE_ENTITY))
             except ValueError as err:
                 self._fuel_discovery_error = str(err)
+        if self._aux_entity and not valid_aux_entity(self.hass, self.windows.climate_entity, self._aux_entity):
+            self._fuel_discovery_error = "Auxiliary heat switch is not linked to this Ecobee"
         self.windows.aux_entity = self._aux_entity
         await self.windows.async_load()
         await self.system.async_load()
         await self.auto_fuel.load()
-        if self.windows.busy:
-            await self.system.async_cancel()
+        await self.comfort.load()
         saved = await self._store.async_load()
         if not saved or saved.get("context") != self._runtime_context():
             return
@@ -387,26 +392,47 @@ class ClimadoCoordinator(DataUpdateCoordinator):
 
     @callback
     def _handle_room_report(self, event: Event) -> None:
+        self.alerts.observe_room(event.data["entity_id"], event.data.get("new_state"))
         self.hass.async_create_task(self.async_request_refresh())
 
-    async def async_unload(self) -> None:
+    async def async_unload(self, *, save=True) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.dispatch.close()
+        await self.async_shutdown()
         await self.feedback.async_close()
         self._cancel_boundary_refresh()
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
-        await self._store.async_save(self._runtime_data())
-        await self.system.async_save()
+        if not save:
+            return
+        async with self._evaluation_lock:
+            for write in (lambda: self._store.async_save(self._runtime_data()),
+                          self.system.async_save, self.comfort.save):
+                try:
+                    await write()
+                except Exception:
+                    # The last verified command record remains authoritative.
+                    # Don't leave HA with unloaded platforms and a loaded entry.
+                    _LOGGER.exception("Climado could not save final state during unload")
 
     @callback
     def _handle_sensor_event(self, event: Event) -> None:
         old = event.data.get("old_state")
         new = event.data.get("new_state")
+        self.system.observe_event(event.data["entity_id"], new, old)
+        self.alerts.observe_equipment(event.data["entity_id"], old, new)
         if old is not None and new is not None and old.state == new.state:
             if event.data.get("entity_id") == self.opt(CONF_OUTDOOR_TEMP_SENSOR):
                 relevant = ("unit_of_measurement",)
             elif event.data.get("entity_id") in (self.opt(CONF_CLIMATE_ENTITY), self.opt(CONF_LOCAL_FEEDBACK_ENTITY)):
-                relevant = ("temperature", "preset_mode", "hvac_action", "current_temperature", "active_sensors", "aux_heat", "equipment_running")
+                relevant = (
+                    "temperature", "preset_mode", "hvac_action", "current_temperature",
+                    "active_sensors", "aux_heat", "equipment_running", "temperature_unit",
+                    "min_temp", "max_temp", "target_temp_step", "hvac_modes",
+                )
             else:
                 return
             if all(old.attributes.get(k) == new.attributes.get(k) for k in relevant):
@@ -437,36 +463,31 @@ class ClimadoCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Schedule the next rate, pre-cool, night, or profile boundary."""
 
-        def next_at(boundary: time) -> datetime:
-            candidate = now.replace(
-                hour=boundary.hour,
-                minute=boundary.minute,
-                second=boundary.second,
-                microsecond=0,
-            )
-            return candidate if candidate > now else candidate + timedelta(days=1)
-
-        midnight = (now + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        candidates = [next_at(night_start), next_at(night_end), midnight]
+        if self.closed:
+            return
+        utc_now = dt_util.as_utc(now)
+        candidates = [next_wall(now, edge) for edge in (night_start, night_end, time.min)]
         for key in (CONF_MAIN_TEMP_SENSOR, CONF_BEDROOM_TEMP_SENSOR):
             entity_id = self.opt(key)
             if temperature_reading(self.hass, entity_id, now=now)["status"] == "ready":
                 expiry = self.hass.states.get(entity_id).last_reported + INDOOR_MAX_AGE
-                candidates.append(dt_util.as_local(expiry))
+                candidates.append(expiry)
         if self.opt(CONF_LOCAL_FEEDBACK_ENTITY):
-            candidates.append(now + timedelta(minutes=1))
+            candidates.append(utc_now + timedelta(minutes=1))
         if self.opt(CONF_ALERTS_ENABLED, True) and (self.windows.busy or self._hvac_mode() == "heat" or self.system.error):
-            candidates.append(now + timedelta(minutes=1))
+            candidates.append(utc_now + timedelta(minutes=1))
+        if self.system.rest_required:
+            candidates.append(utc_now + timedelta(seconds=5 if self.auto_fuel.phase else 60))
+            if self.system.idle_since:
+                candidates.append(self.system.idle_since + OFF_TIME)
         if self.system.pending:
-            candidates.extend([now + timedelta(seconds=5), dt_util.as_local(self.system.pending["until"])])
+            candidates.extend([utc_now + timedelta(seconds=5), self.system.pending["until"]])
         if self.auto_fuel.enabled:
-            candidates.append(now + timedelta(seconds=5 if self.auto_fuel.phase else 30))
+            candidates.append(utc_now + timedelta(seconds=5 if self.auto_fuel.phase else 30))
         cost_options = self._cost_options()
         if cost_options.get("enabled"):
             # State reports can renew freshness without a state_changed event.
-            candidates.append(now + timedelta(minutes=1))
+            candidates.append(utc_now + timedelta(minutes=1))
             outdoor = self.hass.states.get(self.opt(CONF_OUTDOOR_TEMP_SENSOR, ""))
             try:
                 max_age = float(cost_options.get("outdoor_max_age_minutes", 30))
@@ -474,34 +495,27 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 max_age = 0
             if outdoor is not None and 1 <= max_age <= 120:
                 expiry = outdoor.last_reported + timedelta(minutes=max_age)
-                if expiry > dt_util.as_utc(now):
-                    candidates.append(dt_util.as_local(expiry))
+                if expiry > utc_now:
+                    candidates.append(expiry)
         deadlines = [self._prearrival_until, self._manual_hold_until, self._retry_at, self._release_retry_at, self.windows.retry_at, self.window_contacts.deadline]
         if self._absence_since is not None:
             deadlines.append(self._absence_since + timedelta(minutes=int(self.tune(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY))))
         for deadline in deadlines:
-            if deadline is not None and deadline > dt_util.as_utc(now):
-                candidates.append(dt_util.as_local(deadline))
+            if deadline is not None and deadline > utc_now:
+                candidates.append(deadline)
         if self.manual_mode_until is not None:
-            override_end = dt_util.as_local(self.manual_mode_until)
-            if override_end > now:
-                candidates.append(override_end)
-        blocks = plan.weekday if is_workday else plan.weekend
-        for start, _end, tier_id in blocks:
-            rate_start = next_at(start)
+            candidates.append(self.manual_mode_until)
+        for rate_start, tier in plan.transitions(now, is_workday).items():
             candidates.append(rate_start)
-            lead = plan.tiers[tier_id].precool_lead
-            precool_start = rate_start - timedelta(minutes=lead)
-            if lead and rate_start.date() == now.date() and precool_start > now:
-                candidates.append(precool_start)
+            lead = tier.precool_lead
+            if lead:
+                candidates.append(rate_start - timedelta(minutes=lead))
 
         self._cancel_boundary_refresh()
-        boundary = min(candidates)
-        self._boundary_unsub = async_track_point_in_time(
-            self.hass, self._handle_boundary, dt_util.as_utc(boundary)
-        )
+        after = max(utc_now, dt_util.utcnow())
+        boundary = min((t for t in candidates if t > after), default=after + timedelta(seconds=1))
+        self._boundary_unsub = async_track_point_in_time(self.hass, self._handle_boundary, boundary)
 
-    # ---- pre-arrival API ----
     async def async_heading_home(self) -> bool:
         """Return from an away hold and begin explicit pre-arrival comfort."""
         async with self._evaluation_lock:
@@ -553,7 +567,12 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         return self._prearrival_until is not None and dt_util.utcnow() < self._prearrival_until
 
     # ---- helpers ----
+    def _has_presence_sources(self):
+        return bool(self.opt(CONF_PRESENCE_ENTITIES) or self.opt(CONF_OCCUPANCY_ENTITIES))
+
     def _is_occupied(self) -> bool | None:
+        if not self._has_presence_sources():
+            return None
         unknown = False
         for ent in self.opt(CONF_PRESENCE_ENTITIES, []):
             state = self.hass.states.get(ent)
@@ -569,6 +588,9 @@ class ClimadoCoordinator(DataUpdateCoordinator):
 
     def _update_presence(self) -> bool:
         occupied = self._is_occupied()
+        if not self._has_presence_sources():
+            self._absence_since = self._occupied = None
+            self._night_away_allowed = False
         if occupied is not None:
             if occupied:
                 self._absence_since = None
@@ -608,6 +630,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         self._pending_command = None
         self._retry_at = None
         self._command_error = None
+        self.comfort.reset_attempts()
 
     def _thermostat_actual(self) -> tuple | None:
         """The thermostat's current commanded state as ("preset", p) / ("temp", t)."""
@@ -617,11 +640,8 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         preset = state.attributes.get("preset_mode")
         if preset and preset not in ("temp", "none"):
             return ("preset", preset)
-        temp = state.attributes.get("temperature")
-        try:
-            return ("temp", float(temp)) if temp is not None else None
-        except (ValueError, TypeError):
-            return None
+        temp = self._reported_target()
+        return ("temp", temp) if temp is not None else None
 
     def _matches_command(self, actual: tuple | None) -> bool:
         return self._commands_match(self._last_commanded, actual)
@@ -638,13 +658,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
 
     def _next_boundary(self, now: datetime, night_start: time, night_end: time) -> datetime:
         """Next night-window edge after ``now`` (the 'next transition' a hold lasts to)."""
-        candidates = []
-        for t in (night_start, night_end):
-            local = now.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
-            if local <= now:
-                local += timedelta(days=1)
-            candidates.append(local)
-        return dt_util.as_utc(min(candidates))
+        return min(next_wall(now, t) for t in (night_start, night_end))
 
     def _climate_attr(self, key):
         state = self.hass.states.get(self.opt(CONF_CLIMATE_ENTITY))
@@ -654,7 +668,27 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         state = self.hass.states.get(self.opt(CONF_CLIMATE_ENTITY))
         return state.state if state else "unavailable"
 
+    def native_vacation(self) -> bool:
+        """Ecobee deletes a running vacation when asked for another preset."""
+        return self._climate_attr("preset_mode") == "vacation"
+
+    def thermostat_matches(self):
+        entity = self.opt(CONF_CLIMATE_ENTITY)
+        return entity == self.windows.climate_entity and registry_key(self.hass, entity) == self.thermostat_key
+
+    def equipment_key(self):
+        return [self.thermostat_key, registry_key(self.hass, self._aux_entity)]
+
+    def celsius_supported(self):
+        return celsius_supported(self.hass, self.windows.climate_entity)
+
     def _control_blocked(self):
+        if not self.thermostat_matches():
+            return "thermostat_changed"
+        if self.native_vacation():
+            return "native_vacation"
+        if self.dispatch.busy or self.dispatch.stopping:
+            return "equipment_call_pending"
         if self.feedback.mode_disagrees():
             return "feedback_mode_mismatch"
         mode = self._hvac_mode()
@@ -662,24 +696,37 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             return "thermostat_off" if mode == "off" else "unsupported_hvac_mode"
         if mode == "heat" and not self.opt(CONF_HEATING_ENABLED, False):
             return "heating_not_enabled"
-        if mode == "heat":
-            # All Climado temperature entities currently use Celsius.
-            unit = self._climate_attr("temperature_unit") or self.hass.config.units.temperature_unit
-            if unit != "°C":
-                return "unsupported_temperature_unit"
+        if not self.celsius_supported():
+            return "unsupported_temperature_unit"
+        if self.system.unconfirmed or self.system.pending:
+            return "system_mode_unconfirmed"
         return None
 
     def _sync_hvac_context(self):
         context = self._fuel_context()
-        if self._hvac_context is not None and self._hvac_context != context:
+        previous = self._hvac_context
+        if context[0] in _UNAVAILABLE:
+            return
+        if previous and context[0] == previous[0] == "heat" and context[1] is None:
+            # Keep the last known source and any external hold across outages.
+            return
+        mode_changed = previous and context[0] != previous[0]
+        fuel_changed = (previous and context[0] == previous[0] == "heat"
+                        and previous[1] is not None and context[1] != previous[1])
+        if mode_changed or fuel_changed:
             self.clear_prearrival()
             self.clear_manual_hold()
             self._release_retry_at = None
             self._commanded_at = None
-            self._released = True
+            if not self.windows.busy:
+                self.comfort.forget_owner()
         self._hvac_context = context
 
     def _aux_selection(self):
+        if not self.thermostat_matches():
+            return None
+        if self._aux_entity and not valid_aux_entity(self.hass, self.windows.climate_entity, self._aux_entity):
+            return None
         return aux_selection(self.hass, self.opt(CONF_CLIMATE_ENTITY), self._aux_entity)
 
     def _fuel_context(self):
@@ -688,22 +735,18 @@ class ClimadoCoordinator(DataUpdateCoordinator):
     def _next_transition(self, now, night_start, night_end, is_night, plan, is_workday):
         """Soonest upcoming mode/rate change, as {at (UTC iso), label} for the card."""
 
-        def next_at(t: time) -> datetime:
-            d = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
-            return d if d > now else d + timedelta(days=1)
-
         events: list[tuple[datetime, str]] = []
         if is_night:
-            events.append((next_at(night_end), "Day"))
+            events.append((next_wall(now, night_end), "Day"))
         else:
-            events.append((next_at(night_start), "Sleep"))
-            for start, _end, tier_id in (plan.weekday if is_workday else plan.weekend):
-                st = next_at(start)
-                events.append((st, plan.tiers[tier_id].name))
-                lead = plan.tiers[tier_id].precool_lead
+            if night_start != night_end:
+                events.append((next_wall(now, night_start), "Sleep"))
+            for st, tier in plan.transitions(now, is_workday).items():
+                events.append((st, tier.name))
+                lead = tier.precool_lead
                 if lead:
                     events.append((st - timedelta(minutes=lead), "Pre-cool"))
-        events = [(w, l) for w, l in events if w > now]
+        events = [(w, l) for w, l in events if w > dt_util.as_utc(now)]
         if not events:
             return None
         when, label = min(events, key=lambda e: e[0])
@@ -712,7 +755,6 @@ class ClimadoCoordinator(DataUpdateCoordinator):
     def _record_command(self, command: tuple, wrote: bool) -> None:
         if wrote:
             self._pending_command = command
-            self._commanded_at = dt_util.utcnow()
             self._retry_at = self._commanded_at + _MANUAL_GRACE
             # Only branches that outrank a manual hold can write while one is
             # active (away/vacation/pre-arrival/forced). Once the engine has
@@ -728,10 +770,32 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         self._command_error = None
 
     def _confirm_pending(self) -> None:
-        if self._pending_command and self._commands_match(self._pending_command, self._thermostat_actual()):
-            self._record_command(self._pending_command, wrote=False)
+        pending = self._pending_command
+        observed = self.feedback.cloud()
+        if (not pending or not observed or not self._commanded_at
+                or observed.last_reported < self._commanded_at
+                or observed.last_reported > dt_util.utcnow()):
+            return
+        actual = self._thermostat_actual()
+        if self._commands_match(pending, actual):
+            # A value first seen hours later can be a new user or schedule
+            # hold. Show the match, but never acquire permission to release it.
+            if self.comfort.dispatched and dt_util.utcnow() - self._commanded_at <= _MANUAL_GRACE:
+                self.comfort.confirm(pending)
+            else:
+                self.comfort.forget_owner()
+                self.comfort.reset_attempts()
+            self._record_command(pending, wrote=False)
+        elif (actual and self.comfort.before and not self._commands_match(self.comfort.before, actual)
+              and observed.last_reported > self._commanded_at):
+            # Another adjustment while a write was pending supersedes it.
+            self._pending_command = self._retry_at = None
+            self._last_commanded, self._commanded_at = self.comfort.before, None
+            self._command_error = None
+            self.comfort.reset_attempts()
+            self.comfort.forget_owner()
 
-    async def _send_command(self, command: tuple) -> bool:
+    async def _send_command(self, command: tuple, *, protect_cycle=False) -> bool:
         """Wait for the service, then require a matching reported state."""
         if self._control_blocked():
             return False
@@ -740,9 +804,23 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             return False
         service = "set_temperature" if command[0] == "temp" else "set_preset_mode"
         key = "temperature" if command[0] == "temp" else "preset_mode"
-        self._pending_command = command
+        actual = self._thermostat_actual()
+        if not self.comfort.begin(command):
+            return False
+        self._retry_at = dt_util.utcnow() + _MANUAL_GRACE
         try:
-            await self.hass.services.async_call(
+            await self.comfort.save()
+            if (not self.enabled or self._control_blocked() or self.windows.busy
+                    or context != self._fuel_context() or self._thermostat_actual() != actual
+                    or command[0] == "temp" and self._bounded_target(command[1]) != command[1]
+                    or command != self._pending_command
+                    or protect_cycle and self.auto_fuel.running_cycle()):
+                self._pending_command = self._retry_at = None
+                self.comfort.reset_attempts()
+                return False
+            self._commanded_at = dt_util.utcnow()
+            self.comfort.dispatched = True
+            await self.dispatch.async_call(
                 "climate", service,
                 {"entity_id": self.opt(CONF_CLIMATE_ENTITY), key: command[1]},
                 blocking=True,
@@ -794,12 +872,15 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 "enabled": enabled,
                 "status": "disabled" if not enabled else "not_configured",
             }
-            if self.windows.automatic:
+            if self.windows.automatic or (self.windows.require_closed and not self.windows.active):
                 # Removing monitoring must not unexpectedly restart equipment.
                 await self.windows.async_set_owners(manual=True, automatic=False)
         else:
             active, state = self.window_contacts.evaluate(
-                self.hass, contacts, self.windows.automatic,
+                self.hass, contacts, self.windows.automatic or bool(
+                    self.windows.require_closed and self.windows.restore
+                    and self.windows.restore.get("phase") in ("paused", "pausing")
+                ),
                 self.tune(CONF_WINDOW_OPEN_DELAY, DEFAULT_WINDOW_OPEN_DELAY),
                 self.tune(CONF_WINDOW_CLOSE_DELAY, DEFAULT_WINDOW_CLOSE_DELAY),
             )
@@ -811,30 +892,72 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             }
             await self.windows.async_set_owners(automatic=active)
         if self.windows.active and not was_active:
-            await self.system.async_cancel()
             self.clear_prearrival()
             self.clear_manual_hold()
 
+    def _publish_observation(self):
+        """Report an acknowledgement or refusal without evaluating comfort."""
+        if self.closed:
+            return
+        now = dt_util.now()
+        plan = self._plan()
+        tier = plan.tier_at(now, self._is_workday())
+        data = dict(self.data or self._state("inactive", "observing", None, tier, self._occupied, False))
+        data.update(system_control=self.system.snapshot(), auto_fuel=self.auto_fuel.snapshot(),
+                    fuel_control="ulo" if self.auto_fuel.enabled else "manual",
+                    hvac_mode=self._hvac_mode(), hvac_action=self._climate_attr("hvac_action"),
+                    thermostat_feedback=self.feedback.snapshot(),
+                    selected_source=selected_source(self._hvac_mode(), self._aux_selection()),
+                    running_source=running_source(self._climate_attr("equipment_running"), self._climate_attr("hvac_action")))
+        data["heating_alerts"] = self.alerts.update(data)
+        self.async_set_updated_data(data)
+        self._schedule_boundary_refresh(
+            now, _parse_time(self.tune(CONF_NIGHT_START, DEFAULT_NIGHT_START)),
+            _parse_time(self.tune(CONF_NIGHT_END, DEFAULT_NIGHT_END)), plan, self._is_workday(),
+        )
+
     async def async_set_system_mode(self, mode, source=None, context=None):
+        stop = mode == "off" and source is None
+        if stop:
+            self.dispatch.request_stop()
         try:
             async with self._evaluation_lock:
-                if self.auto_fuel.enabled or self.auto_fuel.phase:
-                    await self.auto_fuel.set_enabled(False)
-                await self.system.async_set(mode, source, context)
+                try:
+                    abandon = self.windows.can_abandon and stop
+                    await self.system.async_set(mode, source, context, force=abandon)
+                    if abandon:
+                        await self.windows.async_abandon()
+                except Exception:
+                    self._publish_observation()
+                    raise
         finally:
-            await self.async_refresh()
+            if stop:
+                self.dispatch.finish_stop()
+        await self.async_refresh()
 
     async def async_set_fuel_automation(self, enabled):
-        async with self._evaluation_lock:
-            await self.auto_fuel.set_enabled(enabled)
+        # An in-progress evaluation can be saving an automatic stop or start.
+        # Make a queued cancellation visible before waiting for that lock.
+        if not enabled:
+            self.auto_fuel.disable_requests += 1
+        try:
+            async with self._evaluation_lock:
+                try:
+                    await self.auto_fuel.set_enabled(enabled)
+                except Exception:
+                    self._publish_observation()
+                    raise
+        finally:
+            if not enabled:
+                self.auto_fuel.disable_requests -= 1
         await self.async_refresh()
 
     async def async_recover_fuel_automation(self):
-        try:
-            async with self._evaluation_lock:
+        async with self._evaluation_lock:
+            try:
                 await self.auto_fuel.recover()
-        finally:
-            await self.async_refresh()
+            finally:
+                self._publish_observation()
 
     async def async_set_electricity_plan(self, plan):
         from homeassistant.exceptions import ServiceValidationError
@@ -852,16 +975,26 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         await self.async_request_refresh()
 
     async def async_set_windows_open(self, active):
-        async with self._evaluation_lock:
-            await self.windows.async_set_active(active)
-            await self.system.async_cancel()
-            self.clear_prearrival()
-            self.clear_manual_hold()
+        stop = active and not self.windows.manual
+        if stop:
+            self.dispatch.request_stop()
+        try:
+            async with self._evaluation_lock:
+                if self.windows.manual == active:
+                    return
+                await self.windows.async_set_active(active)
+                self.clear_prearrival()
+                self.clear_manual_hold()
+        finally:
+            if stop:
+                self.dispatch.finish_stop()
         await self.async_refresh()
 
     async def _async_update_data(self) -> dict:
         # Boundary and entity refreshes may overlap while a service is running.
         async with self._evaluation_lock:
+            if self.closed:
+                return self.data or {}
             try:
                 data = await self._evaluate()
                 now = dt_util.now()
@@ -887,6 +1020,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 self._last_fuel_observation = observation
                 data["heating_alerts"] = self.alerts.update(data)
                 await self.system.async_save()
+                await self.comfort.save()
                 return data
             finally:
                 self._save_runtime()
@@ -899,7 +1033,9 @@ class ClimadoCoordinator(DataUpdateCoordinator):
 
     async def _evaluate(self) -> dict:
         self.system.confirm()
+        self.system.observe_rest()
         await self._evaluate_auto_windows()
+        await self.system.async_reconcile_stop()
         # Fuel and comfort must see the same hold at a schedule boundary. In
         # particular, Ecobee's early Home preset stops blocking fuel at 07:00.
         if self._manual_hold_until and dt_util.utcnow() >= self._manual_hold_until:
@@ -914,13 +1050,13 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         )
         released_before_pause = self._released
         self._sync_hvac_context()
-        control_context = self._hvac_context
+        control_context = self._fuel_context()
         now = dt_util.now()
         occupied = self._update_presence()
 
         night_start = _parse_time(self.tune(CONF_NIGHT_START, DEFAULT_NIGHT_START))
         night_end = _parse_time(self.tune(CONF_NIGHT_END, DEFAULT_NIGHT_END))
-        is_night = _in_window(now.time(), night_start, night_end)
+        is_night = night_window_start(now, night_start, night_end) is not None
         is_workday = self._is_workday()
         plan = self._plan()
         if (
@@ -933,10 +1069,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         # Night away-latch (Nest/ecobee style): only allow Away overnight if the
         # house was already empty/away at the moment night began. Once anyone is
         # present during the night, latch it off for the rest of the night.
-        window_start = now.replace(hour=night_start.hour, minute=night_start.minute, second=night_start.second, microsecond=0)
-        if window_start > now:
-            window_start -= timedelta(days=1)
-        window_start = dt_util.as_utc(window_start) if is_night else None
+        window_start = night_window_start(now, night_start, night_end)
         if window_start != self._night_window_start:
             self._night_window_start = window_start
             delay = timedelta(minutes=int(self.tune(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY)))
@@ -950,6 +1083,17 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         if self._prearrival_until and (not self._prearrival_active() or occupied):
             self.clear_prearrival()
 
+        if self.native_vacation():
+            # This is a thermostat event, independent of our Vacation switch.
+            # A night boundary, restart or disable must never end the event.
+            self.clear_prearrival()
+            self.clear_manual_hold()
+            self.comfort.forget_owner()
+            return self._state(
+                MODE_THERMOSTAT_PRESET, "native_vacation", self._reported_target(),
+                plan.tier_at(now, is_workday), occupied, is_night,
+            )
+
         if self.windows.busy:
             restore = self.windows.restore
             released = restore.get("released", True) if restore else released_before_pause
@@ -958,8 +1102,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 self.clear_manual_hold()
                 return self._state("windows_open", "windows_open" if self.windows.active else "windows_restoring", None, plan.tier_at(now, is_workday), occupied, is_night, rate_plan=plan_to_dict(plan))
             self._sync_hvac_context()
-            control_context = self._hvac_context
-            self._released = released
+            control_context = self._fuel_context()
             plan = self._plan()
 
         if fuel_transition:
@@ -968,25 +1111,21 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         if self.system.pending:
             return self._state("inactive", "system_mode_pending", None, plan.tier_at(now, is_workday), occupied, is_night, rate_plan=plan_to_dict(plan))
 
+        if self.system.unconfirmed:
+            return self._state("inactive", "system_mode_unconfirmed", None, plan.tier_at(now, is_workday), occupied, is_night)
+
         if not self.enabled:
             # Hand the thermostat cleanly back to its native schedule (once per
             # disable): otherwise our last hold persists ("until you change it")
             # and silently blocks the ecobee's own comfort schedule.
-            if not self._released and (self._release_retry_at is None or dt_util.utcnow() >= self._release_retry_at):
-                self.clear_manual_hold()
-                self._last_commanded = None  # fresh baseline when re-enabled
-                self._released = await self._release_control()
+            await self._release_if_owned()
             return self._state(MODE_DISABLED, "disabled", None, None, occupied, is_night)
         if blocked := self._control_blocked():
             self.clear_prearrival()
-            if self._release_retry_at is None:
-                self.clear_manual_hold()
-            if blocked == "heating_not_enabled" and not self._released:
-                if self._release_retry_at is None or dt_util.utcnow() >= self._release_retry_at:
-                    self._released = await self._release_control()
+            if blocked == "heating_not_enabled":
+                await self._release_if_owned()
             return self._state("inactive", blocked, None, plan.tier_at(now, is_workday), occupied, is_night, rate_plan=plan_to_dict(plan))
         self._release_retry_at = None
-        self._released = False
 
         comfort_home = float(self.tune(CONF_COMFORT_HOME, DEFAULT_COMFORT_HOME))
         away_temp = float(self.tune(CONF_AWAY_TEMP, DEFAULT_AWAY_TEMP))
@@ -1007,16 +1146,16 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         # Resume, vacation/away/pre-arrival all supersede it.
         actual = self._thermostat_actual()
         if forced is None and not self.vacation:
-            grace_over = self._pending_command is None and self._last_commanded is not None and (
-                self._commanded_at is None
-                or dt_util.utcnow() - self._commanded_at > _MANUAL_GRACE
-            )
+            # Once confirmation arrives, a later adjustment is external even
+            # when the thermostat reported it within our polling grace period.
+            grace_over = self._pending_command is None and self._last_commanded is not None
             if (
                 self._manual_hold_until is None
                 and grace_over
                 and actual is not None
                 and not self._matches_command(actual)
             ):
+                self.comfort.forget_owner()
                 self._manual_hold = actual
                 self._manual_hold_until = self._next_boundary(now, night_start, night_end)
                 _LOGGER.info(
@@ -1063,6 +1202,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             offset, rtier = rate_offset(plan, now, is_workday)
             mode, action, reason = MODE_HOME, ("temp", comfort_home + offset), f"home/{rtier}"
 
+        desired = None
         if action[0] == "preset":
             applied = await self._apply_preset(action[1])
             target = applied
@@ -1075,14 +1215,24 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         else:
             target = action[1]
             reported = self._reported_target()
-            retry_due = self._pending_command and self._retry_at and dt_util.utcnow() >= self._retry_at
+            retry_due = (self._pending_command and self._retry_at and dt_util.utcnow() >= self._retry_at
+                         and not self.auto_fuel.missing_report and self.auto_fuel._idle())
             if (mode == MODE_HOME and forced is None and self.auto_fuel.defer_home_raise
-                    and reported is not None and target > reported and not retry_due):
+                    and (reported is None or target > reported) and not retry_due):
                 # Do not start or prolong a compressor cycle with a scheduled
                 # increase. Leave the current thermostat target in force.
                 reason, target, applied = "home/waiting-for-gas", reported, None
             else:
-                applied = await self._apply(target)
+                desired = target
+                target = self._bounded_target(desired)
+                protect_cycle = (
+                    mode == MODE_HOME and forced is None and self.auto_fuel.enabled
+                    and self._hvac_mode() == "heat" and self._aux_selection() is not True
+                    and tier.tier_id != "ultra_low" and (reported is None or desired > reported)
+                )
+                applied = await self._apply(target, protect_cycle=protect_cycle)
+                if protect_cycle and applied is None and not self._pending_command and self.auto_fuel.running_cycle():
+                    reason, target, desired = "home/waiting-for-gas", self._reported_target(), None
         if control_context != self._fuel_context():
             # A service awaited above may finish after the user changes modes.
             # Never publish its old target as the new season's resolved target.
@@ -1091,10 +1241,12 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         state = self._state(
             mode, reason, target, tier, occupied, is_night, applied, plan_to_dict(plan)
         )
+        state["desired_target"] = desired
+        state["target_limited"] = desired is not None and target is not None and target != desired
         state["is_workday"] = is_workday
         state["rate_profile"] = "weekday" if is_workday else "weekend"
         state["hvac_action"] = self._climate_attr("hvac_action")
-        state["thermostat_target"] = self._climate_attr("temperature")
+        state["thermostat_target"] = self._reported_target()
         state["control_temperature"] = self._climate_attr("current_temperature")
         climate = self.hass.states.get(self.opt(CONF_CLIMATE_ENTITY))
         state["thermostat_updated_at"] = climate.last_reported.isoformat() if climate else None
@@ -1118,59 +1270,38 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             return None
         return target if math.isfinite(target) else None
 
-    async def _apply(self, target):
-        if target is None:
-            return None
-        ent = self.opt(CONF_CLIMATE_ENTITY)
-        state = self.hass.states.get(ent)
-        if state is None:
-            _LOGGER.warning("Climado: climate entity %s not found", ent)
-            return None
-        if self._control_blocked():
-            return None
-        heating = state.state == "heat"
-        dmin = float(state.attributes.get("min_temp", 10 if heating else DEVICE_COOL_MIN))
-        dmax = float(state.attributes.get("max_temp", 28 if heating else DEVICE_COOL_MAX))
-        step = float(state.attributes.get("target_temp_step", 0.5) or 0.5)
-        if not all(math.isfinite(v) for v in (float(target), dmin, dmax, step)) or step <= 0 or dmin > dmax:
-            self._pending_command = None
-            self._retry_at = None
+    def _bounded_target(self, target):
+        attrs = self.feedback.cloud().attributes
+        try:
+            limits = (attrs.get("min_temp"), attrs.get("max_temp"), attrs.get("target_temp_step"))
+            if any(value is None or isinstance(value, bool) for value in limits):
+                raise ValueError
+            dmin, dmax, step = map(float, limits)
+            value = float(target)
+            if not all(math.isfinite(v) for v in (value, dmin, dmax, step)) or step <= 0 or dmin > dmax:
+                raise ValueError
+            value = min(dmax, max(dmin, value))
+            return min(dmax, max(dmin, round(value / step) * step))
+        except (TypeError, ValueError, OverflowError):
+            # Preserve any earlier in-flight request and its attempt budget.
             self._command_error = "Invalid thermostat target or limits"
             return None
-        value = min(dmax, max(dmin, float(target)))
-        value = min(dmax, max(dmin, round(value / step) * step))
-        current = state.attributes.get("temperature")
-        command = ("temp", value)
-        if self._commands_match(command, self._thermostat_actual()) and self._pending_command in (None, command):
-            self._record_command(("temp", value), wrote=False)
-            return current
-        return self._climate_attr("temperature") if await self._send_command(command) else None
 
-    async def _release_control(self):
-        """Cancel our hold so the thermostat's native schedule resumes."""
-        ent = self.opt(CONF_CLIMATE_ENTITY)
-        if self.hass.services.has_service("ecobee", "resume_program"):
-            try:
-                await self.hass.services.async_call(
-                    "ecobee",
-                    "resume_program",
-                    {"entity_id": ent, "resume_all": True},
-                    blocking=True,
-                )
-                _LOGGER.info("Climado disabled: resumed %s native program", ent)
-                self._release_retry_at = None
-                self._command_error = None
-                return True
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Climado: failed to resume program on %s: %s", ent, err)
-                self._command_error = str(err) or type(err).__name__
-                self._release_retry_at = dt_util.utcnow() + _RETRY_DELAY
-                return False
-        else:
-            _LOGGER.info(
-                "Climado disabled: no resume service for %s; last hold remains", ent
-            )
-        return True
+    async def _apply(self, value, *, protect_cycle=False):
+        if value is None or self._control_blocked():
+            return None
+        command = ("temp", value)
+        if self._commands_match(command, self._thermostat_actual()) and self._pending_command is None:
+            self._record_command(command, wrote=False)
+            return self._reported_target()
+        return self._reported_target() if await self._send_command(command, protect_cycle=protect_cycle) else None
+
+    async def _release_if_owned(self):
+        if self._pending_command:
+            self._command_error = "A previous hold is unconfirmed. Check the thermostat before resuming its schedule."
+            self.feedback.request_refresh()
+        elif not self._released and (self._release_retry_at is None or dt_util.utcnow() >= self._release_retry_at):
+            self._released = await self.comfort.release()
 
     async def _apply_preset(self, preset):
         """Hand control to an ecobee comfort setting (Sleep -> Bedroom sensor).
@@ -1186,10 +1317,10 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         if self._control_blocked():
             return None
         command = ("preset", preset)
-        if state.attributes.get("preset_mode") == preset and self._pending_command in (None, command):
+        if state.attributes.get("preset_mode") == preset and self._pending_command is None:
             self._record_command(("preset", preset), wrote=False)
-            return state.attributes.get("temperature")  # already active; avoid churn
-        return self._climate_attr("temperature") if await self._send_command(command) else None
+            return self._reported_target()  # already active; avoid churn
+        return self._reported_target() if await self._send_command(command) else None
 
     def _state(self, mode, reason, target, tier, occupied, is_night, applied=None, rate_plan=None) -> dict:
         rooms = {
@@ -1211,7 +1342,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             "running_source": running_source(self._climate_attr("equipment_running"), self._climate_attr("hvac_action")),
             "equipment_running": self._climate_attr("equipment_running"),
             "hvac_action": self._climate_attr("hvac_action"),
-            "thermostat_target": self._climate_attr("temperature"),
+            "thermostat_target": self._reported_target(),
             "control_temperature": self._climate_attr("current_temperature"),
             "main_temp": rooms["main"]["value"],
             "bedroom_temp": rooms["bedroom"]["value"],
@@ -1231,11 +1362,16 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             "target": target,
             "applied": applied,
             "command_pending": self._pending_command is not None,
+            "command_pending_since": self.comfort.first.isoformat() if self.comfort.first else None,
+            "command_attempts": self.comfort.attempts,
+            "hold_owned": self.comfort.owned is not None,
+            "release_pending": self.comfort.releasing or self._release_retry_at is not None,
             "command_error": self._command_error,
             "tier": tier.name if tier is not None else None,
             "tier_id": tier.tier_id if tier is not None else None,
             "rate_plan": rate_plan,
             "occupied": occupied,
+            "presence_configured": self._has_presence_sources(),
             "is_night": is_night,
             "night_away_allowed": self._night_away_allowed,
             "vacation": self.vacation,

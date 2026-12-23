@@ -129,10 +129,14 @@ class ClimadoSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
+        return {**(self._details() or {}), "climado_key": self.entity_description.key}
+
+    def _details(self):
         data = self.coordinator.data or {}
         if self.entity_description.key == "effective_mode":
             return {
                 "system_control": data.get("system_control"),
+                "presence_configured": data.get("presence_configured"),
                 "thermostat_feedback": data.get("thermostat_feedback"),
                 "heating_alerts": data.get("heating_alerts"),
                 "hvac_mode": data.get("hvac_mode"),
@@ -155,6 +159,12 @@ class ClimadoSensor(CoordinatorEntity, SensorEntity):
                 "aux_heat": data.get("aux_heat"),
                 "equipment_running": data.get("equipment_running"),
                 "applied_setpoint": data.get("applied"),
+                "desired_target": data.get("desired_target"),
+                "target_limited": data.get("target_limited"),
+                "command_pending_since": data.get("command_pending_since"),
+                "command_attempts": data.get("command_attempts"),
+                "hold_owned": data.get("hold_owned"),
+                "release_pending": data.get("release_pending"),
                 "command_pending": data.get("command_pending"),
                 "command_error": data.get("command_error"),
                 "thermostat_target": data.get("thermostat_target"),

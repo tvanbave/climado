@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Add a Climado zone",
-        "description": "Pick the thermostat and sensors. Heating is optional, requires Celsius units, and never switches Heat/Aux. Review the Heating configuration temperatures on the Climado device before enabling heating targets. Sleep uses the ecobee comfort setting unless Use Climado Sleep target is enabled.",
+        "description": "Use Celsius in Home Assistant and on the thermostat. Without presence or occupancy sensors, automatic Away stays off. Heating targets and Automatic fuel selection are separate options. Sleep uses the Ecobee comfort setting unless you enable the Climado Sleep target.",
         "data": {
           "name": "Zone name",
           "climate_entity": "Thermostat (climate entity)",
@@ -37,7 +37,10 @@
       }
     },
     "error": {
-      "same_feedback_entity": "Select a separate local entity for the same physical thermostat, or leave this blank."
+      "same_feedback_entity": "Select a separate local entity for the same physical thermostat, or leave this blank.",
+      "unsupported_unit": "Use Celsius in Home Assistant and on the thermostat.",
+      "invalid_aux": "Choose the Auxiliary heat only switch on this Ecobee device or leave it blank for automatic discovery.",
+      "thermostat_fixed": "The thermostat for this zone is fixed. Create a separate zone for another thermostat."
     },
     "abort": {
       "already_configured": "This thermostat already has a Climado zone."
@@ -47,10 +50,10 @@
     "step": {
       "init": {
         "title": "Climado options",
-        "description": "Setpoints and timeouts are Configuration entities on the Climado device. Review the separate Heating temperatures before enabling heating targets. Heating requires Celsius units and preserves your selected Heat/Aux source; it does not provide automatic furnace fallback. Sleep uses the ecobee comfort setting unless Use Climado Sleep target is enabled.",
+        "description": "Use Celsius in Home Assistant and on the thermostat. Without presence or occupancy sensors, automatic Away stays off. Heating targets and Automatic fuel selection are separate options. Sleep uses the Ecobee comfort setting unless you enable the Climado Sleep target.",
         "data": {
           "name": "Zone name",
-          "climate_entity": "Thermostat (climate entity)",
+          "climate_entity": "Thermostat (fixed for this zone)",
           "local_feedback_entity": "Local feedback thermostat (optional, same physical thermostat; read-only)",
           "main_temp_sensor": "Regulating temperature sensor",
           "bedroom_temp_sensor": "Bedroom / second sensor",
@@ -94,7 +97,10 @@
     },
     "error": {
       "same_feedback_entity": "Select a separate local entity for the same physical thermostat, or leave this blank.",
-      "invalid_heat_cost": "Invalid heat-cost inputs. Check the details above."
+      "invalid_heat_cost": "Invalid heat-cost inputs. Check the details above.",
+      "unsupported_unit": "Use Celsius in Home Assistant and on the thermostat.",
+      "invalid_aux": "Choose the Auxiliary heat only switch on this Ecobee device or leave it blank for automatic discovery.",
+      "thermostat_fixed": "The thermostat for this zone is fixed. Create a separate zone for another thermostat."
     }
   }
 }

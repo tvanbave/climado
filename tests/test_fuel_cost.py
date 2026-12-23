@@ -5,9 +5,9 @@ import pytest
 
 from custom_components.climado.fuel_cost import (
     UNION_SOUTH_M1_2026_Q3 as TARIFF,
-    UNION_SOUTH_M1_2026_Q4,
 )
 from custom_components.climado.fuel_cost import (
+    UNION_SOUTH_M1_2026_Q4,
     GasTariff,
     compare_heat_costs,
     interpolate_cop,

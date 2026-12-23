@@ -4,7 +4,7 @@ set_system_mode:
     Explicit manual thermostat command for one Climado entry. Start from Off
     with fresh idle equipment feedback. Gas selects Ecobee Aux-only and starts
     heating; heat_pump selects explicit Heat. Fan settings are unchanged.
-    Blocked during Windows open or restoration. No automatic fuel selection.
+    During a failed restoration, Off cancels the saved start. No automatic fuel selection.
   fields:
     entry_id:
       name: Climado entry
@@ -32,6 +32,12 @@ start_pre_arrival:
     home or the lead window elapses. Omitted fields fall back to the configured
     defaults.
   fields:
+    entry_id:
+      name: Climado entry
+      description: Required when more than one zone is configured.
+      selector:
+        config_entry:
+          integration: climado
     lead_minutes:
       name: Lead minutes
       description: How long to heat or cool before the window expires.
@@ -78,15 +84,33 @@ start_pre_arrival:
 clear_pre_arrival:
   name: Clear pre-arrival
   description: Cancel active pre-arrival heating or cooling and recompute immediately.
+  fields:
+    entry_id:
+      name: Climado entry
+      description: Required when more than one zone is configured.
+      selector:
+        config_entry:
+          integration: climado
 
 set_rate_plan:
   name: Set rate plan
   description: >-
-    Persist a custom TOU/ULO schedule (which hours map to which tier). Each block
+    Persist a custom ULO schedule (which hours map to which tier). Each block
     is [start_hour, end_hour, tier_id]; tier_id is one of ultra_low / off_peak /
     mid_peak / on_peak. On-peak coast and pre-cool are set via the device number
     entities.
   fields:
+    entry_id:
+      name: Climado entry
+      description: Required when more than one zone is configured.
+      selector:
+        config_entry:
+          integration: climado
+    expected_plan:
+      name: Original plan
+      description: Optional snapshot that prevents overwriting a concurrent edit.
+      selector:
+        object:
     plan:
       name: Plan
       description: >-
@@ -113,7 +137,8 @@ set_fuel_automation:
     entry_id:
       required: true
       selector:
-        text:
+        config_entry:
+          integration: climado
     enabled:
       required: true
       selector:

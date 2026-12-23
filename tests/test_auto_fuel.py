@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 
-from custom_components.climado.auto_fuel import ulo_source
 from custom_components.climado import _register_services
+from custom_components.climado.auto_fuel import ulo_source
 from custom_components.climado.coordinator import ClimadoCoordinator
 
 
 def report(e, source="gas", mode="heat", outdoor=6, equipment="", action="idle"):
-    e.c._aux_entity = "switch.ecobee_aux"
+    e.c._aux_entity = e.bind_aux("ecobee_aux")
     e.entry.options.update(aux_heat_switch="switch.ecobee_aux", heating_enabled=True,
                            outdoor_temp_sensor="sensor.outdoor")
     attrs = dict(e.hass.states.get("climate.test").attributes)

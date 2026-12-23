@@ -3,14 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-// Exercise rendering decisions without a browser or the external Lit CDN.
+// Exercise rendering decisions without requiring a browser.
 const source = readFileSync(new URL("../custom_components/climado/frontend/climado-card.js", import.meta.url), "utf8")
   .replace(/import\s*\{[^}]+\}\s*from\s*"[^"]+";/, "");
 const classes = new Map();
 const flatten = (value) => Array.isArray(value) ? value.map(flatten).join("") : typeof value === "function" ? "" : String(value ?? "");
 const template = (strings, ...values) => strings.reduce((text, part, i) => text + part + flatten(values[i]), "");
 const context = vm.createContext({
-  LitElement: class {}, html: template, css: template,
+  LitElement: class { requestUpdate() {} }, html: template, css: template,
   customElements: { define: (name, cls) => classes.set(name, cls) },
   window: {}, console: { info() {} },
 });
@@ -71,9 +71,9 @@ test("pending Sleep shows an unconfirmed target and waiting status", () => {
   assert.doesNotMatch(view, /command failed/);
 });
 
-test("failed command shows retry status", () => {
+test("failed command surfaces the exact error", () => {
   const view = card({ command_pending: true, command_error: "offline" }).render();
-  assert.match(view, /Thermostat command failed; retrying/);
+  assert.match(view, /offline/);
   assert.doesNotMatch(view, /Waiting for thermostat confirmation/);
 });
 
@@ -553,7 +553,7 @@ test("heating targets use entity metadata even after an entity is renamed", asyn
 });
 
 test("Sleep target is explicit, rename-safe and distinguishes saved Home from active Sleep", async () => {
-  const item = card({ hvac_mode: "heat", regulating: "thermostat" });
+  const item = card({ hvac_mode: "heat", regulating: "thermostat", thermostat_target:21 });
   for (const [id, state, key] of [["number.night", "21.5", "heat_sleep"], ["number.day", "22", "heat_home"], ["switch.night_override", "off", "heat_sleep_enabled"]]) {
     item.hass.states[id] = {state, attributes:{climado_key:key}};
     item.hass.entities[id] = {device_id:"test"};
@@ -576,6 +576,7 @@ test("Sleep target is explicit, rename-safe and distinguishes saved Home from ac
   item.hass.states["switch.night_override"].state = "on";
   item.hass.states["sensor.climado_control_reason"].state = "sleep/climado-target";
   item.hass.states["sensor.climado_resolved_target"].state = "21.5";
+  item.hass.states["sensor.climado_effective_mode"].attributes.thermostat_target=21.5;
   assert.match(item.render(), /Sleep \(°C\) · Active/);
   assert.match(item.render(), /class="tlabel">Sleep target/);
   assert.doesNotMatch(item.render(), /Bedroom target|Saved only/);
@@ -652,4 +653,227 @@ test("cloud Off is not shown as the selected heating source during local mode di
   }});
   assert.match(item.render(), /Heating source: waiting for Ecobee confirmation/);
   assert.doesNotMatch(item.render(), /Selected: Off/);
+});
+
+function setup({ zone = "test", attributes = {}, plan, scheme = "ULO" } = {}) {
+  const card = new (classes.get("climado-card"))();
+  const states = {};
+  const calls = [];
+  const prefix = "climado_" + zone + "_";
+  function add(domain, key, state, attrs = {}) {
+    const id = domain + "." + prefix + key;
+    states[id] = { state, attributes: attrs };
+    return id;
+  }
+  const anchor = add("select", "mode", "auto");
+  add("sensor", "effective_mode", "home", {system_control:{entry_id:"test"}, ...attributes});
+  add("sensor", "control_reason", "home/tier:ultra_low");
+  add("sensor", "resolved_target", "26");
+  const tier = add("sensor", "rate_tier", "off_peak", { plan, electricity_plan: scheme });
+  add("number", "heating_home", "26", { climado_key: "heat_home" });
+  const master = add("switch", "climado_control", "on");
+  add("switch", "vacation", "off");
+  const windows = add("switch", "windows_open", "off");
+  add("switch", "climado_sleep_heating_target", "off", { climado_key: "heat_sleep_enabled" });
+  card.setConfig({ entity: anchor, rate_editor: true });
+  card.hass = {
+    states,
+    entities: Object.fromEntries(Object.keys(states).map(id => [id, { device_id: "test" }])),
+    services: { climado: { set_fuel_automation: {}, set_system_mode: {}, set_rate_plan: {} } },
+    callService: async (domain, name, data) => { calls.push({ domain, name, data }); },
+  };
+  card._notify = () => {};
+  return { card, states, tier, master, windows, calls };
+}
+
+const tou = {
+  weekday: [[0,7,"off_peak"],[7,11,"on_peak"],[11,17,"mid_peak"],[17,19,"on_peak"],[19,24,"off_peak"]],
+  weekend: [[0,24,"off_peak"]],
+};
+const ulo = {
+  weekday: [[0,7,"ultra_low"],[7,16,"mid_peak"],[16,21,"on_peak"],[21,23,"mid_peak"],[23,24,"ultra_low"]],
+  weekend: [[0,7,"ultra_low"],[7,23,"off_peak"],[23,24,"ultra_low"]],
+};
+
+test("Switching TOU to ULO starts a new draft and changes only the requested hour", async () => {
+  const { card, states, tier, calls } = setup({ plan: tou, scheme: "TOU" });
+  card.render();
+  assert.equal(card._draft, null);
+  states[tier].attributes = { electricity_plan: "ULO", plan: ulo };
+  card.render();
+  assert.equal(card._backendPlan(card._entities()).weekday[0][2], "ultra_low");
+  card._paint("weekday", 12);
+  await card._save();
+  assert.equal(calls[0].name, "set_rate_plan");
+  assert.equal(calls[0].data.plan.weekday[0][2], "ultra_low");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].data.plan.weekend)), ulo.weekend);
+  assert.equal(calls[0].data.entry_id, "test");
+});
+
+test("An edit during Save stays dirty until it has been submitted", async () => {
+  const { card, calls } = setup({ plan: ulo });
+  card.render();
+  card._paint("weekday", 12);
+  const save = card._save();
+  card._paint("weekend", 5);
+  await save;
+  assert.equal(calls[0].data.plan.weekend[0][2], "ultra_low");
+  assert.equal(card._draft.weekend[5], "off_peak");
+  assert.equal(card._dirty(), true);
+});
+
+test("Control Room keeps master and Windows open distinct", () => {
+  const { card, master, windows, calls } = setup({ zone: "control_room" });
+  const entities = card._entities();
+  assert.equal(entities.enable, master);
+  assert.equal(entities.windows, windows);
+  card._toggle(entities.enable);
+  assert.equal(calls[0].name, "toggle");
+  assert.equal(calls[0].data.entity_id, master);
+});
+
+test("A failed write shows the reported setpoint without claiming the requested target", () => {
+  const { card } = setup({ attributes: {
+    hvac_mode: "heat", thermostat_target: 22, command_pending: true, command_error: "timeout",
+  } });
+  const details = card._renderHeatingTargets(card._entities());
+  assert.doesNotMatch(details, /Active/);
+  assert.match(details, /22°/);
+});
+
+test("Rest locks manual start even when an older backend advertises can_start", async () => {
+  const system = { entry_id: "test", hvac_mode: "off", cloud_hvac_mode: "off", source_available: true,
+    modes: ["off", "heat", "cool"], can_start: true, pending: null };
+  const { card, calls } = setup({ attributes: {
+    system_control: system, auto_fuel: { enabled: true, phase: "stopping", reason: "Waiting for five-minute equipment rest" },
+  } });
+  assert.equal(card._canSetSystem(system, "heat"), false);
+  await card._setSystemMode(card._entities(),"heat");
+  assert.equal(calls.length,0);
+});
+
+test("Stable role metadata handles translations, registry order and ambiguous duplicates", async () => {
+  const {card, master, windows, states, calls} = setup({zone:"control_room"});
+  const move = (old, id, key, device_id="test") => {
+    states[id]={state:"off",attributes:{climado_key:key}};
+    card.hass.entities[id]={device_id};
+    if (old) { delete states[old]; delete card.hass.entities[old]; }
+  };
+  move(master,"switch.salon","enabled");
+  move(windows,"switch.fenetres","windows_open");
+  move(null,"sensor.wrong_domain","enabled");
+  move(null,"switch.other_device","enabled","other");
+  card.hass.entities=Object.fromEntries(Object.entries(card.hass.entities).reverse());
+  const e=card._entities();
+  assert.equal(e.enable,"switch.salon");
+  assert.equal(e.windows,"switch.fenetres");
+  move(null,"switch.duplicate","enabled");
+  assert.equal(card._entities().enable,undefined);
+  await card._toggle(e.enable,"enable");
+  assert.equal(calls.length,0);
+  await card._toggle(e.windows,"windows");
+  assert.equal(calls[0].data.entity_id,"switch.fenetres");
+});
+
+test("Rejected switch and selector actions surface the HA error", async () => {
+  const {card}=setup();
+  card.hass.callService=async()=>{throw new Error("rejected by HA");};
+  const e=card._entities();
+  await card._toggle(e.windows,"windows");
+  assert.match(card.render(),/rejected by HA/);
+  await card._setMode(e,"sleep");
+  assert.match(card.render(),/rejected by HA/);
+});
+
+test("Clean plans refresh and dirty plans require a reset after external edits", async () => {
+  const {card,states,tier,calls}=setup();
+  card.render();
+  assert.equal(card._draft,null);
+  states[tier].attributes.plan=ulo;
+  card.render();
+  assert.equal(card._draft.weekend[0],"ultra_low");
+  states[tier].attributes.plan={...ulo,weekend:[[0,24,"mid_peak"]]};
+  card.render();
+  assert.equal(card._draft.weekend[0],"mid_peak");
+  card._paint("weekday",12);
+  states[tier].attributes.plan=ulo;
+  assert.match(card.render(),/schedule changed/i);
+  await card._save();
+  assert.equal(calls.length,0);
+  card._initDraft(card._entities());
+  card._paint("weekend",21);
+  await card._save();
+  assert.equal(calls.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].data.expected_plan)),ulo);
+});
+
+test("No edit is sent to another entry or while a handoff is active", async()=>{
+  const {card,states,calls}=setup({plan:ulo});
+  card.render();
+  card._paint("weekday",12);
+  const attrs=states[card._entities().effective_mode].attributes;
+  attrs.auto_fuel={phase:"stopping"};
+  await card._save();
+  assert.equal(calls.length,0);
+  attrs.auto_fuel=null;
+  attrs.system_control.entry_id="other";
+  await card._save();
+  assert.equal(calls.length,0);
+});
+
+test("A clamped profile is distinguished from the current setpoint",()=>{
+  const {card,states}=setup({attributes:{hvac_mode:"heat",thermostat_target:22,desired_target:26,target_limited:true,applied_setpoint:22}});
+  const e=card._entities();
+  states[e.target].state="22";
+  const view=card._renderHeatingTargets(e);
+  assert.doesNotMatch(view,/Home \(°C\) · Active/);
+  assert.match(view,/22°/);
+  assert.match(view,/26°/);
+});
+
+test("Heating inputs and the Sleep switch reject stale bindings and off-step values",async()=>{
+  const {card,states,calls}=setup();
+  const e=card._entities();
+  const input={value:"21.25"};
+  await card._setHeatingTarget(e.heat_home,input,"heat_home");
+  assert.equal(input.value,"26");
+  states[e.heat_home].attributes.climado_key="heat_away";
+  states[e.heat_sleep_enabled].attributes.climado_key="windows_open";
+  await card._setHeatingTarget(e.heat_home,{value:"21.5"},"heat_home");
+  await card._setSleepTargetEnabled(e.heat_sleep_enabled);
+  assert.equal(calls.length,0);
+});
+
+test("A changed registry entry or a different Climado entry invalidates a rendered system button",async()=>{
+  const item=systemCard({});
+  const e=item._entities();
+  const control=item.hass.states[e.effective_mode].attributes.system_control;
+  control.entry_id="another";
+  await item._setSystemMode(e,"cool");
+  control.entry_id="test";
+  item.hass.entities[e.effective_mode].device_id="other-device";
+  await item._setSystemMode(e,"cool");
+  assert.equal(item.calls.length,0);
+});
+
+test("The card requires affirmative applied evidence when the backend provides it",()=>{
+  const {card,states}=setup({attributes:{hvac_mode:"heat",thermostat_target:26,applied_setpoint:null}});
+  const e=card._entities();
+  const attrs=states[e.effective_mode].attributes;
+  for (const applied of [null,NaN,"unavailable",25]){
+    attrs.applied_setpoint=applied;
+    assert.doesNotMatch(card._renderHeatingTargets(e),/Active/);
+  }
+  attrs.applied_setpoint=26;
+  assert.match(card._renderHeatingTargets(e),/Active/);
+  attrs.thermostat_feedback={mode_disagreement:true};
+  assert.doesNotMatch(card._renderHeatingTargets(e),/Active/);
+});
+
+test("Window recovery and cancelling Automatic show the consequences of Off",()=>{
+  const system={entry_id:"test",hvac_mode:"off",modes:["heat","off"],can_abandon:true,can_stop:true};
+  const {card}=setup({attributes:{system_control:system,auto_fuel:{phase:"stopping",enabled:true}}});
+  assert.match(card.render(),/can leave heating off/);
+  assert.match(card.render(),/Choose Off to cancel the failed window restoration/);
+  assert.equal(card._canSetSystem(system,"off"),true);
 });

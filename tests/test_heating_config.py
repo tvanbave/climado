@@ -63,6 +63,7 @@ def test_prearrival_service_schema_accepts_each_season_threshold():
 @pytest.mark.parametrize("saved,expected", [(None, False), ("off", False), ("on", True)])
 async def test_sleep_switch_restores_only_explicit_opt_in(engine, monkeypatch, saved, expected):
     from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
     from custom_components.climado.switch import ClimadoSleepHeatingSwitch
 
     monkeypatch.setattr(CoordinatorEntity, "async_added_to_hass", AsyncMock())
@@ -77,6 +78,7 @@ async def test_sleep_switch_restores_only_explicit_opt_in(engine, monkeypatch, s
 
 async def test_sleep_number_restore_and_edit(engine, monkeypatch):
     from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
     from custom_components.climado.number import ClimadoNumber
 
     monkeypatch.setattr(CoordinatorEntity, "async_added_to_hass", AsyncMock())
@@ -91,3 +93,16 @@ async def test_sleep_number_restore_and_edit(engine, monkeypatch):
     await number.async_set_native_value(22)
     assert number.native_value == engine.c.tune("heat_sleep") == 22
     engine.c.async_request_refresh.assert_awaited_once()
+
+async def test_config_dialog_preserves_changes_from_concurrent_rate_editor():
+    entry = SimpleNamespace(data={}, options={"electricity_plan": "TOU"})
+    flow = ClimadoOptionsFlow(entry)
+    flow.async_show_form = Mock(side_effect=lambda **kw: kw)
+    flow.async_create_entry = Mock(side_effect=lambda **kw: kw)
+    form = await flow.async_step_init({"name": "Zone", "configure_heat_cost": True})
+    assert form["step_id"] == "heat_cost"
+    plan = {"weekday": [[0, 24, "mid_peak"]], "weekend": [[0, 24, "off_peak"]]}
+    entry.options = {"electricity_plan": "ULO", "rate_plan": plan}
+    result = await flow.async_step_heat_cost({"enabled": False})
+    assert result["data"]["rate_plan"] == plan
+    assert result["data"]["electricity_plan"] == "ULO"

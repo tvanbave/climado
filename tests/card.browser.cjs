@@ -5,14 +5,55 @@ const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 
+async function render(page, zone, scheme) {
+  return page.evaluate(async ({zone,scheme}) => {
+    const prefix='climado_'+zone+'_';
+    const states={};
+    function add(domain, key, state, attributes={}) {
+      const id=domain+'.'+prefix+key;
+      states[id]={state,attributes};
+      return id;
+    }
+    const entity=add('select','mode','auto');
+    add('sensor','effective_mode','home',{hvac_mode:'heat',thermostat_target:22,command_pending:true,command_error:'timeout',system_control:{entry_id:'test'}});
+    add('sensor','control_reason','home/tier:off_peak');
+    add('sensor','resolved_target','26');
+    const tier=add('sensor','rate_tier','Off-peak',{electricity_plan:scheme,profile:'weekday',tier_id:'off_peak',
+      plan:{weekday:[[0,7,'off_peak'],[7,11,'on_peak'],[11,17,'mid_peak'],[17,19,'on_peak'],[19,24,'off_peak']],weekend:[[0,24,'off_peak']]}});
+    add('number','heating_home','26',{climado_key:'heat_home'});
+    const master=add('switch','climado_control','on');
+    add('switch','vacation','off');
+    const windows=add('switch','windows_open','off');
+    add('switch','climado_sleep_heating_target','off',{climado_key:'heat_sleep_enabled'});
+    const card=document.createElement('climado-card');
+    card.setConfig({entity,rate_editor:true});
+    window.calls=[];
+    card.hass={states,services:{climado:{set_rate_plan:{}}},entities:Object.fromEntries(Object.keys(states).map(id=>[id,{device_id:'one'}])),
+      callService:async(...args)=>window.calls.push(args)};
+    document.body.replaceChildren(card);
+    window.card=card;
+    await card.updateComplete;
+    return {windows,tier,master};
+  },{zone,scheme});
+}
+
+
 (async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    await page.route('https://climado.test/**', route => {
-      if (route.request().url().endsWith('card.js')) return route.fulfill({ contentType: 'text/javascript',
+    const external=[];
+    await page.route('**/*', route => {
+      const url=new URL(route.request().url());
+      if(url.origin!=='https://climado.test'){
+        external.push(url.hostname);
+        return route.abort();
+      }
+      if (url.pathname==='/climado_static/lit-3.1.0.js') return route.fulfill({ contentType:'text/javascript',
+        body:fs.readFileSync(path.join(__dirname,'../custom_components/climado/frontend/lit-3.1.0.js'),'utf8') });
+      if (url.pathname==='/climado_static/climado-card.js') return route.fulfill({ contentType: 'text/javascript',
         body: fs.readFileSync(path.join(__dirname, '../custom_components/climado/frontend/climado-card.js'), 'utf8') });
       return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><style>
         body { margin: 12px; background: #fafafa; font: 16px Arial; color:var(--primary-text-color); --primary-color:#009ac1; --primary-text-color:#222; --secondary-text-color:#666; --card-background-color:white; --divider-color:#ddd; }
@@ -24,7 +65,7 @@ const assert = require('node:assert/strict');
           set disabled(value) { this.shadowRoot.querySelector('input').disabled=value; }
         }
         customElements.define('ha-switch',Switch);
-        await import('/card.js');
+        await import('/climado_static/climado-card.js?v=fixture');
         const states={
           'select.climado_mode':{state:'auto',attributes:{}},
           'sensor.climado_effective_mode':{state:'inactive',attributes:{main_temp:18,bedroom_temp:18.5,hvac_mode:'off',hvac_action:'idle',running_source:'idle',selected_source:'off',system_control:{entry_id:'test',hvac_mode:'off',modes:['off','cool','heat'],can_start:true,can_stop:true,source_available:true}}},
@@ -348,7 +389,7 @@ const assert = require('node:assert/strict');
       const states={...c.hass.states,
         'number.climado_heat_sleep':{state:'20',attributes:{climado_key:'heat_sleep',min:10,max:28,step:.5}},
         'switch.climado_sleep_target':{state:'off',attributes:{climado_key:'heat_sleep_enabled'}},
-        'sensor.climado_effective_mode':{state:'sleep',attributes:{hvac_mode:'heat',hvac_action:'idle',main_temp:21.3,bedroom_temp:20.9,regulating:'bedroom'}},
+        'sensor.climado_effective_mode':{state:'sleep',attributes:{hvac_mode:'heat',hvac_action:'idle',main_temp:21.3,bedroom_temp:20.9,regulating:'bedroom',thermostat_target:21}},
         'sensor.climado_control_reason':{state:'night/ecobee-sleep',attributes:{}},
         'sensor.climado_resolved_target':{state:'21',attributes:{}}
       };
@@ -372,7 +413,7 @@ const assert = require('node:assert/strict');
         'sensor.climado_resolved_target':{state:'21.5',attributes:{}},
         'sensor.climado_control_reason':{state:'sleep/climado-target',attributes:{}}
       }};
-      await window.report({regulating:'thermostat'});
+      await window.report({regulating:'thermostat',thermostat_target:21.5});
     });
     assert.equal(await page.locator('.tlabel').textContent(),'Sleep target');
     await page.getByText('Sleep (°C) · Active',{exact:true}).waitFor();
@@ -388,6 +429,100 @@ const assert = require('node:assert/strict');
         await page.screenshot({path:path.join(os.tmpdir(),`climado-sleep-target-${dark?'dark':'light'}-${width}.png`),fullPage:true});
       }
     }
+    const {windows,master}=await render(page,'control_room','TOU');
+    await page.locator('label.tgl').filter({hasText:'Climado control'}).locator('input').click();
+    assert.deepEqual(await page.evaluate(()=>window.calls),[['switch','toggle',{entity_id:master}]]);
+    await page.locator('label.tgl').filter({hasText:'Windows open'}).locator('input').click();
+    assert.deepEqual(await page.evaluate(()=>window.calls[1]),['switch','toggle',{entity_id:windows}]);
+    console.log('Verified master and window controls for Control Room.');
+    const {tier}=await render(page,'test','TOU');
+    await page.getByText('Heating targets',{exact:true}).click();
+    assert.doesNotMatch(await page.locator('.heating-targets').innerText(), /Active/);
+    assert.match(await page.locator('.heating-targets').innerText(), /22°/);
+    console.log('Verified a failed write shows the lower reported target.');
+    await page.evaluate(async tier=>{
+      const old=card.hass.states[tier];
+      const plan={weekday:[[0,7,'ultra_low'],[7,16,'mid_peak'],[16,21,'on_peak'],[21,23,'mid_peak'],[23,24,'ultra_low']],
+        weekend:[[0,7,'ultra_low'],[7,23,'off_peak'],[23,24,'ultra_low']]};
+      const attrs={...old.attributes,electricity_plan:'ULO',plan};
+      card.hass={...card.hass,states:{...card.hass.states,[tier]:{...old,attributes:attrs}}};
+      await card.updateComplete;
+    },tier);
+    await page.locator('.gwrap.editable').first().locator('.cell').nth(12).click();
+    await page.getByRole('button',{name:'Save rate plan'}).click();
+    const sent=await page.evaluate(()=>calls[0]);
+    assert.equal(sent[1],'set_rate_plan');
+    assert.equal(sent[2].entry_id,'test');
+    assert.deepEqual(sent[2].plan.weekend,[[0,7,'ultra_low'],[7,23,'off_peak'],[23,24,'ultra_low']]);
+    assert.equal(sent[2].expected_plan.weekday[0][2],'ultra_low');
+    if (process.argv[2]) {
+      const fixture=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+      assert.equal(Object.keys(fixture.states).length,44);
+      const roles=await page.evaluate(async ({states,entities,roles})=>{
+        const card=document.createElement('climado-card');
+        // Rename each writable item and reverse the order supplied by the HA registry.
+        for(const role of ['enabled','heat_home','windows_open','mode','effective_mode']) {
+          const old=roles[role], id=old.split('.')[0]+'.renamed_'+Object.keys(roles).indexOf(role);
+          states[id]=states[old]; delete states[old];
+          entities[id]=entities[old]; delete entities[old];
+          roles[role]=id;
+        }
+        card.setConfig({entity:roles.mode,rate_editor:true});
+        window.calls=[];
+        card.hass={states,entities:Object.fromEntries(Object.entries(entities).reverse()),
+          services:{climado:{set_rate_plan:{},set_system_mode:{},set_fuel_automation:{}}},
+          callService:async(...args)=>{ window.calls.push(args); if(args[0]==='switch') throw new Error('Simulated service failure'); }};
+        document.body.replaceChildren(card);
+        window.card=card;
+        await card.updateComplete;
+        return roles;
+      },fixture);
+      const power=page.locator('label.tgl').filter({hasText:'Climado control'}).locator('input');
+      assert(await power.isChecked());
+      await power.click();
+      await page.getByText('Simulated service failure',{exact:true}).waitFor({timeout:2000});
+      assert(await power.isChecked());
+      await page.getByText('Heating targets',{exact:true}).click();
+      assert.match(await page.locator('.heating-targets').innerText(),/Home .*Active/);
+      const home=page.getByLabel('Heating Home target',{exact:true});
+      await home.fill('20.5');
+      assert.doesNotMatch(await page.locator('.target-inputs label').first().innerText(),/Active/);
+      await home.press('Tab');
+      await page.evaluate(()=>card.updateComplete);
+      assert.equal(Number(await home.inputValue()),20);
+      await page.evaluate(async roles=>{
+        const states={...card.hass.states};
+        const number=states[roles.heat_home];
+        states[roles.heat_home]={...number,state:'20.5'};
+        card.hass={...card.hass,states};
+        await card.updateComplete;
+      },roles);
+      assert.equal(Number(await home.inputValue()),20.5);
+      assert.doesNotMatch(await page.locator('.target-inputs label').first().innerText(),/Active/);
+      await page.evaluate(async roles=>{
+        const states={...card.hass.states};
+        const eff=states[roles.effective_mode];
+        states[roles.resolved_target]={...states[roles.resolved_target],state:'20.5'};
+        states[roles.effective_mode]={...eff,attributes:{...eff.attributes,thermostat_target:20.5,applied_setpoint:20.5}};
+        card.hass={...card.hass,states};
+        await card.updateComplete;
+      },roles);
+      assert.match(await page.locator('.target-inputs label').first().innerText(),/Active/);
+      await page.evaluate(()=>card.shadowRoot.activeElement?.blur());
+      assert.deepEqual(await page.evaluate(()=>window.calls),[
+        ['switch','toggle',{entity_id:roles.enabled}],
+        ['number','set_value',{entity_id:roles.heat_home,value:20.5}],
+      ]);
+      for (const width of [320,390,1100]) {
+        await page.setViewportSize({width,height:1250});
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+        await page.screenshot({path:path.join(os.tmpdir(),'climado-from-ha-'+width+'.png'),fullPage:true});
+      }
+      console.log('Verified 44 HA entities, renamed controls, target edit and rejected switch action.');
+    }
+    assert.deepEqual(external,[]);
+    console.log('Verified offline cold load and TOU to ULO edit with the weekend preserved.');
     assert.deepEqual(errors,[]);
     console.log('Targets, source draft, explicit Heat request, observed state and Windows guards passed; no page errors.');
   } finally { await browser.close(); }

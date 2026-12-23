@@ -3,8 +3,8 @@
  * Alarmo-style control surface + TOU/ULO colored rate grid for the Climado
  * integration.
  *
- * No build step: imports Lit from a CDN so it can be dropped into /config/www
- * and registered as a Lovelace resource.
+ * The card loads its bundled Lit module from the same Home Assistant path.
+ * Keep both JavaScript files together when installing manually.
  *
  * Config:
  *   type: custom:climado-card
@@ -14,7 +14,7 @@
  *   # rate_plan: { weekday: [[0,7,"ultra_low"],...], weekend: [...] }
  *   # rate_editor: true                       # advanced: edit/save both schedules
  *
- * Status: fully functional against the v0.3+ backend. The card ships inside the
+ * The card ships inside the
  * integration and is served + auto-registered at /climado_static/climado-card.js;
  * rate-grid Save persists via the climado.set_rate_plan service.
  */
@@ -22,7 +22,7 @@ import {
   LitElement,
   html,
   css,
-} from "https://unpkg.com/lit@3.1.0/index.js?module";
+} from "./lit-3.1.0.js";
 
 const TIERS = {
   ultra_low: { name: "Ultra-low", color: "#2e7d32" },
@@ -48,6 +48,26 @@ const DEFAULT_PLAN = {
     [23, 24, "ultra_low"],
   ],
 };
+
+// The Home Assistant entity ID is editable and can contain the zone name.
+// Legacy matching is limited to complete role suffixes on the same device.
+const ROLES = [
+  ["select", "mode", "mode", /_mode$/],
+  ["select", "electricity_plan", "electricity_plan", /_electricity_plan$/],
+  ["sensor", "fuel_recommendation", "fuel_recommendation", /_fuel_(?:cost_)?recommendation$/],
+  ["sensor", "effective_mode", "effective_mode", /_effective_mode$/],
+  ["sensor", "reason", "reason", /_(?:control_)?reason$/],
+  ["sensor", "resolved_target", "target", /_resolved_target$/],
+  ["sensor", "rate_tier", "tier", /_rate_tier$/],
+  ["sensor", "presence", "presence", /_presence$/],
+  ["switch", "enabled", "enable", /_climado_control$/],
+  ["switch", "vacation", "vacation", /_vacation$/],
+  ["switch", "windows_open", "windows", /_windows_open$/],
+  ["switch", "heat_sleep_enabled", "heat_sleep_enabled"],
+  ["button", "prearrival", "prearrival", /_heading_home(?:_pre_cool)?$/],
+  ["button", "resume", "resume", /_resume(?:_clear_overrides)?$/],
+  ...["heat_home", "heat_sleep", "heat_away", "heat_vacation", "heat_prearrival"].map(key => ["number", key, key]),
+];
 
 const MODES = ["auto", "home", "away", "sleep", "vacation"];
 const MODE_ICON = {
@@ -98,7 +118,7 @@ function numericValue(value) {
 
 class ClimadoCard extends LitElement {
   static get properties() {
-    return { hass: {}, _config: {}, _draft: { state: true }, _heatSource: { state: true }, _systemBusy: { state: true }, _systemError: { state: true }, _targetBusy: { state: true }, _rateBusy: { state: true }, _rateError: { state: true } };
+    return { hass: {}, _config: {}, _draft: { state: true }, _heatSource: { state: true }, _systemBusy: { state: true }, _systemError: { state: true }, _targetBusy: { state: true }, _editingTarget: { state: true }, _rateBusy: { state: true }, _rateError: { state: true }, _actionError: { state: true }, _saving: { state: true }, _saveError: { state: true } };
   }
 
   static getConfigElement() {
@@ -115,11 +135,15 @@ class ClimadoCard extends LitElement {
   setConfig(config) {
     if (!config.entity) throw new Error("Set 'entity' to a Climado entity");
     this._config = config;
-    this._draft = null; // lazy-init from plan
+    this._draft = this._draftEntry = this._revision = null;
+    this._saving = this._saveError = this._actionError = null;
+    this._awaitingPlan = null;
+    this._sendingRequest = null;
     this._baseDraft = null;
     this._heatSource = "heat_pump";
     this._systemBusy = false;
     this._systemError = null;
+    this._editingTarget = null;
     this._targetBusy = false;
     this._rateBusy = false;
     this._rateError = null;
@@ -172,31 +196,21 @@ class ClimadoCard extends LitElement {
   _entities() {
     const reg = this.hass.entities || {};
     const anchor = reg[this._config.entity];
-    const deviceId = anchor && anchor.device_id;
-    const found = {};
-    const ids = deviceId
-      ? Object.keys(reg).filter((e) => reg[e].device_id === deviceId)
-      : [this._config.entity];
-    for (const id of ids) {
-      const key = this._attr(id, "climado_key");
-      if (id.startsWith("number.") && ["heat_home", "heat_sleep", "heat_away", "heat_vacation", "heat_prearrival"].includes(key)) found[key] = id;
-      else if (id.startsWith("switch.") && key === "heat_sleep_enabled") found.heat_sleep_enabled = id;
-      else if (id.startsWith("select.") && (key === "electricity_plan" || id.endsWith("_electricity_plan"))) found.electricity_plan = id;
-      else if (id.includes("fuel_cost_recommendation") || id.includes("fuel_recommendation")) found.fuel_recommendation = id;
-      else if (id.startsWith("select.")) found.mode = id;
-      else if (id.includes("effective_mode")) found.effective_mode = id;
-      else if (id.includes("control_reason") || id.includes("_reason")) found.reason = id;
-      else if (id.includes("resolved_target")) found.target = id;
-      else if (id.includes("rate_tier")) found.tier = id;
-      else if (id.includes("presence")) found.presence = id;
-      else if (id.includes("climado_control")) found.enable = id;
-      else if (id.startsWith("switch.") && id.includes("vacation")) found.vacation = id;
-      else if (id.startsWith("switch.") && id.includes("windows_open")) found.windows = id;
-      else if (id.startsWith("button.") && id.includes("heading_home")) found.prearrival = id;
-      else if (id.startsWith("button.") && id.includes("resume")) found.resume = id;
+    const device = anchor?.device_id;
+    if (!device || (anchor.platform && anchor.platform !== "climado")) return {};
+    const ids = Object.keys(reg).filter(id => reg[id]?.device_id === device
+      && (!anchor.config_entry_id || !reg[id].config_entry_id || reg[id].config_entry_id === anchor.config_entry_id)
+      && (!reg[id].platform || reg[id].platform === "climado"));
+    const found = { climate: this._config.climate };
+    const roles = ids.map(id => ({ id, domain: id.split(".")[0], key: this._attr(id, "climado_key") }));
+    const modern = roles.some(({key}) => key === "mode" || key === "effective_mode");
+    for (const [domain, key, role, legacy] of ROLES) {
+      const matches = roles.filter(r => r.domain === domain && (r.key === key
+        || (!modern && !r.key && legacy?.test(r.id))));
+      if (matches.length === 1) found[role] = matches[0].id;
     }
-    // explicit overrides
-    return { ...found, climate: this._config.climate };
+    found.entry_id = this._attr(found.effective_mode, "system_control")?.entry_id;
+    return found;
   }
 
   _state(id) {
@@ -226,7 +240,8 @@ class ClimadoCard extends LitElement {
 
   // ---- actions ----
   async _setElectricityPlan(e, plan) {
-    if (!this._available(e.electricity_plan) || this._rateBusy || !["ULO", "TOU"].includes(plan)
+    if (this._entities().electricity_plan !== e.electricity_plan
+      || !this._available(e.electricity_plan) || this._rateBusy || this._saving || !["ULO", "TOU"].includes(plan)
       || this._attr(e.effective_mode, "auto_fuel")?.phase) return;
     if (this._state(e.electricity_plan).state === plan) return;
     this._rateBusy = true;
@@ -258,12 +273,16 @@ class ClimadoCard extends LitElement {
     </div>${this._rateError ? html`<div class="system-error" role="alert">${this._rateError}</div>` : ""}`;
   }
 
-  async _setHeatingTarget(entity, input) {
-    if (this._targetBusy) return;
+  async _setHeatingTarget(entity, input, role = this._attr(entity, "climado_key")) {
+    if (this._targetBusy || !["heat_home", "heat_sleep", "heat_away", "heat_vacation", "heat_prearrival"].includes(role)
+      || this._entities()[role] !== entity) return;
     const value = input.value.trim() === "" ? NaN : Number(input.value);
     const min = numericValue(this._attr(entity, "min")) ?? 10;
     const max = numericValue(this._attr(entity, "max")) ?? 28;
-    if (!this._available(entity) || !Number.isFinite(value) || value < min || value > max) {
+    const step = numericValue(this._attr(entity, "step")) ?? 0.5;
+    const steps = (value - min) / step;
+    if (!this._available(entity) || !Number.isFinite(value) || value < min || value > max
+        || step <= 0 || Math.abs(steps - Math.round(steps)) > 1e-6) {
       input.value = this._state(entity)?.state || "";
       this._systemError = "Heating target is outside the supported range";
       return;
@@ -276,12 +295,16 @@ class ClimadoCard extends LitElement {
       input.value = this._state(entity)?.state || "";
       this._systemError = err?.message || "Heating target could not be saved";
     } finally {
+      // Lit remembers the last property it assigned. Explicitly restore the
+      // observed value while HA has yet to publish a successful number write.
+      if (this._entities()[role] === entity) input.value = this._state(entity)?.state || "";
+      this._editingTarget = null;
       this._targetBusy = false;
     }
   }
 
-  async _setSleepTargetEnabled(entity) {
-    if (!this._available(entity) || this._targetBusy) return;
+  async _setSleepTargetEnabled(entity, control) {
+    if (this._entities().heat_sleep_enabled !== entity || !this._available(entity) || this._targetBusy) return;
     this._targetBusy = true;
     try {
       const service = this._state(entity).state === "on" ? "turn_off" : "turn_on";
@@ -291,23 +314,33 @@ class ClimadoCard extends LitElement {
       this._systemError = err?.message || "Sleep target control could not be changed";
     } finally {
       this._targetBusy = false;
+      if (control && this._entities().heat_sleep_enabled === entity) control.checked = this._state(entity)?.state === "on";
     }
   }
 
   _systemState(e) {
-    return this._attr(e.effective_mode, "system_control");
+    const current = this._attr(e.effective_mode, "system_control");
+    if (!this._available(e.effective_mode) || !current || current.entry_id !== e.entry_id
+      || this._entities().effective_mode !== e.effective_mode) return null;
+    return current;
   }
 
   _canSetSystem(system, mode) {
-    if (!system?.entry_id || this._systemBusy || !this.hass.services?.climado?.set_system_mode) return false;
-    if (!system.modes?.includes(mode)) return false;
-    if (mode === "off") return system.can_stop && (system.hvac_mode !== "off" || (system.cloud_hvac_mode && system.cloud_hvac_mode !== "off") || !!system.pending);
-    return system.can_start && (mode !== "heat" || system.source_available);
+    if (!system?.entry_id || !this.hass.services?.climado?.set_system_mode || !system.modes?.includes(mode)) return false;
+    if (mode === "off") {
+      const sendingStart = this._systemBusy && ["cool", "heat"].includes(this._sendingRequest?.mode);
+      return !!(system.can_stop && (!this._systemBusy || sendingStart)
+        && (system.hvac_mode !== "off" || (system.cloud_hvac_mode && system.cloud_hvac_mode !== "off")
+          || system.pending || system.error || system.can_abandon || sendingStart));
+    }
+    const transition = this._attr(this._entities().effective_mode, "auto_fuel")?.phase;
+    return !!(!transition && !this._systemBusy && !system.pending
+      && system.can_start && (mode !== "heat" || system.source_available));
   }
 
   _canChooseHeatSource(system) {
     // Choosing a draft never commands equipment; starting Heat has separate guards.
-    return !!(system?.entry_id && system.hvac_mode === "off"
+    return !!(!this._attr(this._entities().effective_mode, "auto_fuel")?.phase && system?.entry_id && system.hvac_mode === "off"
       && (system.cloud_hvac_mode === undefined || system.cloud_hvac_mode === "off")
       && system.source_available && system.modes?.includes("heat")
       && !system.pending && !this._systemBusy);
@@ -357,7 +390,7 @@ class ClimadoCard extends LitElement {
     const system = this._systemState(e);
     if (!this._canSetSystem(system, mode)) return;
     this._systemBusy = true;
-    this._sendingRequest = { mode, source: mode === "heat" ? this._heatSource : null, requested_at: new Date().toISOString() };
+    const request = this._sendingRequest = { mode, source: mode === "heat" ? this._heatSource : null, requested_at: new Date().toISOString() };
     this._systemError = null;
     if (mode === "off" && ["heat_pump", "gas"].includes(system.heat_source)) this._heatSource = system.heat_source;
     const data = { entry_id: system.entry_id, hvac_mode: mode };
@@ -365,28 +398,38 @@ class ClimadoCard extends LitElement {
     try {
       await this.hass.callService("climado", "set_system_mode", data);
     } catch (err) {
-      this._systemError = err?.message || "System command failed";
+      if (this._sendingRequest === request) this._systemError = err?.message || "System command failed";
     } finally {
-      this._systemBusy = false;
+      if (this._sendingRequest === request) {
+        this._systemBusy = false;
+        this._sendingRequest = null;
+      }
+    }
+  }
+
+  async _action(role, entity, domain, service, fields = {}) {
+    if (!entity || this._entities()[role] !== entity || !this._callable(entity)) return;
+    this._actionError = null;
+    try {
+      await this.hass.callService(domain, service, { entity_id: entity, ...fields });
+    } catch (err) {
+      this._actionError = err?.message || "Home Assistant rejected this action";
     }
   }
 
   _setMode(e, mode) {
-    if (!this._available(e.mode)) return;
-    this.hass.callService("select", "select_option", {
-      entity_id: e.mode,
-      option: mode,
-    });
+    if (!this._available(e.mode) || !MODES.includes(mode)) return;
+    return this._action("mode", e.mode, "select", "select_option", { option: mode });
   }
 
-  _toggle(entity) {
-    if (!this._available(entity)) return;
-    this.hass.callService("switch", "toggle", { entity_id: entity });
+  async _toggle(entity, role = "enable", control) {
+    if (!this._available(entity) || !["enable", "windows", "vacation"].includes(role)) return;
+    await this._action(role, entity, "switch", "toggle");
+    if (control && this._entities()[role] === entity) control.checked = this._state(entity)?.state === "on";
   }
 
-  _press(entity) {
-    if (!this._callable(entity)) return;
-    this.hass.callService("button", "press", { entity_id: entity });
+  _press(entity, role) {
+    return this._action(role, entity, "button", "press");
   }
 
   _notify(message) {
@@ -399,9 +442,58 @@ class ClimadoCard extends LitElement {
     );
   }
 
+  _editorSource(e) {
+    // Do not seed an editable schedule from the display fallback or TOU.
+    const state = this._state(e.tier);
+    const entry = this._systemState(e)?.entry_id;
+    if (!this._config?.rate_editor || !entry || !this._available(e.tier)
+        || state.attributes?.electricity_plan !== "ULO"
+        || (e.electricity_plan && this._state(e.electricity_plan)?.state !== "ULO")
+        || this._attr(e.effective_mode, "electricity_plan") === "TOU") return null;
+    const plan = state.attributes.plan;
+    for (const profile of ["weekday", "weekend"]) {
+      if (!Array.isArray(plan?.[profile])) return null;
+      let at = 0;
+      for (const row of plan[profile]) {
+        if (!Array.isArray(row) || row.length !== 3 || row[0] !== at
+            || !Number.isInteger(row[1]) || row[1] <= at || row[1] > 24
+            || !TIER_CYCLE.includes(row[2])) return null;
+        at = row[1];
+      }
+      if (at !== 24) return null;
+    }
+    return { entry, plan, revision: JSON.stringify([entry, "ULO", plan.weekday, plan.weekend]) };
+  }
+
+  _initDraft(e) {
+    const source = this._editorSource(e);
+    if (!source || this._saving) return;
+    this._draftEntry = source.entry;
+    this._revision = source.revision;
+    this._awaitingPlan = this._saveError = null;
+    this._baseDraft = this._draft = {
+      weekday: blocksToHours(source.plan.weekday),
+      weekend: blocksToHours(source.plan.weekend),
+    };
+  }
+
+  _syncDraft(e) {
+    const source = this._editorSource(e);
+    if (!source) return null;
+    if (source.revision === this._awaitingPlan) {
+      this._revision = source.revision;
+      this._awaitingPlan = null;
+    }
+    if (!this._saving && (!this._draft || this._draftEntry !== source.entry
+        || (this._revision !== source.revision && !this._dirty()))) this._initDraft(e);
+    return source;
+  }
+
   _paint(profile, hour) {
-    if (!this._config?.rate_editor) return;
-    if (!this._draft) this._initDraft(this._entities());
+    const e = this._entities();
+    const source = this._syncDraft(e);
+    if (!source || this._draftEntry !== source.entry || !this._draft
+        || !["weekday", "weekend"].includes(profile) || !Number.isInteger(hour) || hour < 0 || hour > 23) return;
     const cur = this._draft[profile][hour];
     const next = TIER_CYCLE[(TIER_CYCLE.indexOf(cur) + 1) % TIER_CYCLE.length];
     this._draft = {
@@ -410,36 +502,36 @@ class ClimadoCard extends LitElement {
     };
   }
 
-  _initDraft(e) {
-    const plan = this._backendPlan(e);
-    this._draft = {
-      weekday: blocksToHours(plan.weekday),
-      weekend: blocksToHours(plan.weekend),
-    };
-    this._baseDraft = {
-      weekday: [...this._draft.weekday],
-      weekend: [...this._draft.weekend],
-    };
+  _canSave(e, source) {
+    return !!(source && this._dirty() && !this._saving && !this._awaitingPlan && !this._rateBusy
+      && this._available(e.mode) && this._available(e.effective_mode)
+      && this._revision === source.revision && this._draftEntry === source.entry
+      && !this._attr(e.effective_mode, "auto_fuel")?.phase && !this._systemState(e)?.pending
+      && this.hass.services?.climado?.set_rate_plan);
   }
 
   async _save() {
-    if (!this._draft || !this._dirty()) return;
+    const e = this._entities();
+    const source = this._editorSource(e);
+    if (!this._canSave(e, source)) return;
+    const submitted = this._saving = this._draft;
+    this._saveError = null;
     const plan = {
-      weekday: hoursToBlocks(this._draft.weekday),
-      weekend: hoursToBlocks(this._draft.weekend),
+      weekday: hoursToBlocks(submitted.weekday),
+      weekend: hoursToBlocks(submitted.weekend),
     };
     try {
-      await this.hass.callService("climado", "set_rate_plan", { plan });
-      this._baseDraft = {
-        weekday: [...this._draft.weekday],
-        weekend: [...this._draft.weekend],
-      };
-      this.requestUpdate();
-      this._notify("Climado: rate plan saved");
+      await this.hass.callService("climado", "set_rate_plan", {
+        entry_id: source.entry, plan, expected_plan: source.plan,
+      });
+      if (this._saving !== submitted) return;
+      this._baseDraft = submitted; // New edits replace the draft immutably.
+      this._awaitingPlan = JSON.stringify([source.entry, "ULO", plan.weekday, plan.weekend]);
+      this._notify("Climado rate plan saved");
     } catch (err) {
-      this._notify(
-        `Climado: failed to save rate plan${err?.message ? ` — ${err.message}` : ""} (see Home Assistant logs).`
-      );
+      if (this._saving === submitted) this._saveError = err?.message || "Could not save this rate plan";
+    } finally {
+      if (this._saving === submitted) this._saving = null;
     }
   }
 
@@ -461,14 +553,15 @@ class ClimadoCard extends LitElement {
         ><div class="pad">Climado entity not found: ${this._config.entity}</div></ha-card
       >`;
     }
-    if (!this._draft) this._initDraft(e);
+    const draftSource = this._syncDraft(e);
 
     const a = (k) => this._attr(e.effective_mode, k);
     const modeReady = this._available(e.mode);
     const effectiveReady = this._available(e.effective_mode);
     const controlsReady = modeReady && effectiveReady;
     const electricityPlan = this._attr(e.tier, "electricity_plan") || "ULO";
-    const editor = this._config.rate_editor === true && electricityPlan !== "TOU";
+    const editor = !!draftSource && this._draftEntry === draftSource.entry;
+    const conflict = editor && !this._saving && this._revision !== draftSource.revision;
     const mode = cleanValue(this._state(e.mode)?.state) || "auto";
     const eff = cleanValue(this._state(e.effective_mode)?.state);
     const reason = cleanValue(this._state(e.reason)?.state);
@@ -506,15 +599,15 @@ class ClimadoCard extends LitElement {
     const unavailable = !effectiveReady;
     const off = eff === "disabled" || (enableReady && !enableOn);
     const dirty = this._dirty();
-    const canResume = !!(holdUntil || preUntil);
+    const canResume = !!(holdUntil || preUntil || a("command_error"));
     const restoring = a("windows_restoring") === true;
     const restoration = a("windows_restoration");
-    const localRestoreTarget = restoring && restoration?.phase === "paused"
+    const localRestoreTarget = restoring && ["paused", "starting"].includes(restoration?.phase)
       && localFeedback && ["heat", "cool"].includes(restoration.mode)
       && feedback.hvac_mode === restoration.mode ? numericValue(feedback.target) : null;
     const showLocalTarget = !unavailable && holdTemp == null && target == null && localRestoreTarget != null;
     const bigTemp = holdTemp != null ? holdTemp : target ?? (showLocalTarget ? localRestoreTarget : null);
-    const bigLabel = holdTemp != null ? "Hold" : eff === "thermostat_preset" ? "Thermostat target" : reason === "sleep/climado-target" ? "Sleep target" : regulating === "bedroom" ? "Bedroom target" : "Target";
+    const bigLabel = holdTemp != null ? "Hold" : target != null && (a("command_pending") || a("command_error")) ? "Requested" : eff === "thermostat_preset" ? "Thermostat target" : reason === "sleep/climado-target" ? "Sleep target" : regulating === "bedroom" ? "Bedroom target" : "Target";
     const restoreTitle = restoration?.phase === "pausing" ? "Finishing pause"
       : ({heat: "Restoring heating", cool: "Restoring cooling", off: "Restoring Off"})[restoration?.mode] || "Restoring thermostat";
     const title = unavailable ? "Unavailable" : restoring ? restoreTitle : reason === "fuel_transition" ? "Changing source" : reason === "thermostat_off" ? "System off" : reason === "system_mode_pending" ? "Waiting" : eff === "thermostat_preset" && holdVal?.[0] === "preset" ? `Thermostat ${this._humanMode(holdVal[1])}` : this._humanMode(eff);
@@ -543,8 +636,10 @@ class ClimadoCard extends LitElement {
               <span class="dot ${cooling ? "cool" : ""}"></span>${subtitle}
             </div>
             <div class="control-note">${controlLabel}</div>
+            ${this._actionError ? html`<div class="system-error" role="alert">${this._actionError}</div>` : ""}
+            ${a("presence_configured") === false ? html`<div class="control-note">Add presence or occupancy sensors for automatic Away.</div>` : ""}
             ${commandError
-              ? html`<div class="control-note">Thermostat command failed; retrying</div>`
+              ? html`<div class="system-error" role="alert">${commandError}</div>`
               : commandPending
                 ? html`<div class="control-note">${feedback?.target_confirmed_locally ? "Target confirmed locally; syncing Ecobee" : "Waiting for thermostat confirmation"}</div>`
                 : ""}
@@ -630,7 +725,7 @@ class ClimadoCard extends LitElement {
               aria-label="${windowsLabel}"
               .checked=${windowsOn}
               .disabled=${!windowsReady}
-              @change=${() => this._toggle(e.windows)}
+              @change=${event => this._toggle(e.windows, "windows", event.currentTarget)}
             ></ha-switch>
             ${windowsLabel}
           </label>` : ""}
@@ -638,7 +733,7 @@ class ClimadoCard extends LitElement {
             <ha-switch
               .checked=${enableOn}
               .disabled=${!enableReady}
-              @change=${() => this._toggle(e.enable)}
+              @change=${event => this._toggle(e.enable, "enable", event.currentTarget)}
             ></ha-switch>
             Climado control
           </label>
@@ -646,7 +741,7 @@ class ClimadoCard extends LitElement {
             <ha-switch
               .checked=${vacOn}
               .disabled=${!vacationReady}
-              @change=${() => this._toggle(e.vacation)}
+              @change=${event => this._toggle(e.vacation, "vacation", event.currentTarget)}
             ></ha-switch>
             Vacation
           </label>
@@ -664,7 +759,7 @@ class ClimadoCard extends LitElement {
             @click=${() => this._headingHome(e)}>
             <ha-icon icon="mdi:home-clock"></ha-icon><span>Heading home</span>
           </button>
-          <button class="action ghost" ?disabled=${!resumeReady || !canResume} @click=${() => this._press(e.resume)}>
+          <button class="action ghost" ?disabled=${!resumeReady || !canResume} @click=${() => this._press(e.resume, "resume")}>
             <ha-icon icon="mdi:restart"></ha-icon><span>Resume</span>
           </button>
         </div>
@@ -675,6 +770,9 @@ class ClimadoCard extends LitElement {
           ${dirty && editor ? html`<span class="unsaved">Unsaved changes</span>` : ""}
         </div>
         ${this._renderElectricityPlan(e)}
+        ${conflict ? html`<div class="system-error" role="alert">Schedule changed. Reset to load the latest hours before editing again.</div>` : ""}
+        ${editor && this._saveError ? html`<div class="system-error" role="alert">${this._saveError}</div>` : ""}
+        ${editor && this._awaitingPlan && !conflict ? html`<div class="control-note">Waiting for Home Assistant to report the saved plan.</div>` : ""}
         ${editor
           ? html`${this._grid("weekday", "Weekday", true)} ${this._grid("weekend", "Weekend / holiday", true)}`
           : this._grid(rateProfile, this._profileLabel(rateProfile), false)}
@@ -688,10 +786,10 @@ class ClimadoCard extends LitElement {
 
         ${editor
           ? html`<div class="row">
-              <button class="action" ?disabled=${!controlsReady || !dirty} @click=${() => this._save()}>
+              <button class="action" ?disabled=${!this._canSave(e, draftSource)} @click=${() => this._save()}>
                 <ha-icon icon="mdi:content-save"></ha-icon><span>Save rate plan</span>
               </button>
-              <button class="action ghost" ?disabled=${!dirty} @click=${() => this._initDraft(e)}>
+              <button class="action ghost" ?disabled=${!!this._saving || (!dirty && !conflict)} @click=${() => this._initDraft(e)}>
                 <ha-icon icon="mdi:restore"></ha-icon><span>Reset</span>
               </button>
             </div>`
@@ -719,7 +817,7 @@ class ClimadoCard extends LitElement {
   }
 
   async _headingHome(e) {
-    if (this._canHeadHome(e)) await this._press(e.prearrival);
+    if (this._canHeadHome(e)) await this._press(e.prearrival, "prearrival");
   }
 
   _rateProfile(e) {
@@ -798,6 +896,9 @@ class ClimadoCard extends LitElement {
           </button>`)}
       </div>
       ${this._renderAutomaticSource(e, system, automatic, feedback)}
+      ${automatic?.missing_report ? html`<div class="control-note">${automatic.missing_report} · ${automatic.waiting_seconds}s${automatic.comfort_fallback ? " · Comfort fallback available" : ""}</div>` : ""}
+      ${automatic?.phase ? html`<div class="control-note">Turning off Automatic now can leave heating off. Verify the thermostat before restarting.</div>` : ""}
+      ${system.can_abandon ? html`<div class="control-note">Choose Off to cancel the failed window restoration.</div>` : ""}
       ${!system.source_available ? html`<div class="control-note">Heating source unavailable</div>` : ""}
       ${automatic?.enabled || automatic?.error ? html`<div class="control-note" role="status">${automatic.reason}${automatic.enabled && automatic.outdoor_c !== null ? ` · Outside ${this._temp(automatic.outdoor_c)}` : ""}</div>` : ""}
       ${!automatic?.enabled && (automatic?.error || system.error) && this.hass.services?.climado?.recover_fuel_automation ? html`
@@ -851,20 +952,35 @@ class ClimadoCard extends LitElement {
     const mode = this._state(e.effective_mode)?.state;
     const heating = this._attr(e.effective_mode, "hvac_mode") === "heat";
     const waitingForGas = this._state(e.reason)?.state === "home/waiting-for-gas";
-    const activeKey = heating && !waitingForGas ? ({home: "heat_home", sleep: sleepEnabled ? "heat_sleep" : null,
-      away: "heat_away", vacation: "heat_vacation", pre_arrival: "heat_prearrival"})[mode] : null;
+    const a = key => this._attr(e.effective_mode, key);
+    const reported = numericValue(a("thermostat_target"));
+    const desired = numericValue(a("desired_target"));
     const activeTarget = numericValue(this._state(e.target)?.state);
+    const attributes = this._state(e.effective_mode)?.attributes || {};
+    const applied = numericValue(a("applied_setpoint"));
+    const hasEvidence = !("applied_setpoint" in attributes)
+      || (applied !== null && reported !== null && Math.abs(applied - reported) < 0.3);
+    const confirmed = hasEvidence && heating && !waitingForGas && !a("command_pending") && !a("command_error")
+      && !a("target_limited") && !a("thermostat_feedback")?.mode_disagreement && !a("windows_open")
+      && !a("windows_restoring") && !a("system_control")?.pending && !a("system_control")?.error
+      && activeTarget !== null && reported !== null && Math.abs(activeTarget - reported) < 0.3;
+    const activeKey = confirmed ? ({home: "heat_home", sleep: sleepEnabled ? "heat_sleep" : null,
+      away: "heat_away", vacation: "heat_vacation", pre_arrival: "heat_prearrival"})[mode] : null;
     return html`<details class="heating-targets"><summary>Heating targets</summary>
-      ${heating && activeTarget !== null ? html`<div class="control-note" role="status">Active: ${this._humanMode(mode)} · ${this._temp(activeTarget)}${mode === "sleep" && !sleepEnabled ? " · Ecobee" : ""}</div>` : ""}
-      <div class="target-inputs">${targets.map(([key, label]) => html`<label>${label} (°C)${key === activeKey ? " · Active" : key === "heat_sleep" && !sleepEnabled ? " · Saved only" : ""}
+      ${confirmed ? html`<div class="control-note" role="status">Active: ${this._humanMode(mode)} · ${this._temp(reported)}${mode === "sleep" && !sleepEnabled ? " · Ecobee" : ""}</div>`
+        : heating ? html`<div class="control-note" role="status">Thermostat target · ${this._temp(reported)}</div>` : ""}
+      ${heating && a("target_limited") ? html`<div class="control-note">Saved ${this._temp(desired)} · Thermostat limit ${this._temp(activeTarget)}</div>` : ""}
+      <div class="target-inputs">${targets.map(([key, label]) => html`<label>${label} (°C)${key === activeKey && key !== this._editingTarget && !this._targetBusy && numericValue(this._state(e[key])?.state) === activeTarget ? " · Active" : key === "heat_sleep" && !sleepEnabled ? " · Saved only" : ""}
         <input type="number" aria-label=${`Heating ${label} target`} .value=${this._available(e[key]) ? this._state(e[key]).state : ""}
           min=${this._attr(e[key], "min") ?? 10} max=${this._attr(e[key], "max") ?? 28} step=${this._attr(e[key], "step") ?? .5}
-          ?disabled=${!this._available(e[key]) || this._targetBusy} @change=${event => this._setHeatingTarget(e[key], event.target)}>
+          @input=${() => { this._editingTarget = key; }}
+          @blur=${() => { if (this._editingTarget === key) this._editingTarget = null; }}
+          ?disabled=${!this._available(e[key]) || this._targetBusy} @change=${event => this._setHeatingTarget(e[key], event.target, key)}>
       </label>`)}</div>
       ${e.heat_sleep_enabled ? html`<label class="sleep-target-toggle">
         <ha-switch aria-label="Use Climado Sleep target" .checked=${sleepEnabled}
           .disabled=${!this._available(e.heat_sleep_enabled) || this._targetBusy}
-          @change=${() => this._setSleepTargetEnabled(e.heat_sleep_enabled)}></ha-switch>
+          @change=${event => this._setSleepTargetEnabled(e.heat_sleep_enabled, event.currentTarget)}></ha-switch>
         <span>Use Climado Sleep target</span>
       </label>` : ""}
       <div class="control-note">${sleepEnabled ? "Sleep: Climado temperature hold · Ecobee sensor selection" : "Sleep: Ecobee comfort setting"}</div>
@@ -956,6 +1072,10 @@ class ClimadoCard extends LitElement {
     if (!reason) return "Waiting for Climado to report its state";
     const map = {
       vacation: "Vacation setback",
+      system_mode_unconfirmed: "Check thermostat mode and fuel before restarting",
+      equipment_call_pending: "Waiting for an earlier thermostat request",
+      thermostat_changed: "Thermostat registration changed. Check the device configuration.",
+      native_vacation: "Ecobee vacation active · Climado control paused",
       manual_away: "Away (manual)",
       away: "Away — nobody home",
       pre_arrival: "Pre-cooling for your arrival",
@@ -1450,4 +1570,4 @@ window.customCards.push({
   documentation: "https://github.com/tvanbave/climado",
 });
 
-console.info("%c CLIMADO-CARD %c 0.4.0b12 ", "background:#1565c0;color:#fff", "");
+console.info("%c CLIMADO-CARD %c 0.4.0b13 ", "background:#1565c0;color:#fff", "");

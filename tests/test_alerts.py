@@ -130,3 +130,52 @@ async def test_invalid_restored_alert_setting_falls_back_without_breaking_contro
     engine.c.set_tunable("alert_cold_delay_minutes", float("nan"))
     report(engine)
     assert not engine.c.alerts.update({"windows_open": True})["issues"]
+
+@pytest.mark.parametrize("value", ["18", "unavailable", "nan"])
+async def test_cold_timer_resets_on_intervening_report_before_refresh(engine,monkeypatch,value):
+    from unittest.mock import AsyncMock
+    e=engine
+    monkeypatch.setattr(e.c,"async_request_refresh",AsyncMock())
+    await e.c.async_setup_listeners()
+    report(e)
+    await e.hass.async_block_till_done()
+    e.c.alerts.update({"windows_open":True})
+    e.clock.value+=timedelta(minutes=9)
+    report(e,room=value)
+    report(e,room=15)
+    await e.hass.async_block_till_done()
+    e.clock.value+=timedelta(minutes=1)
+    assert not e.c.alerts.update({"windows_open":True})["issues"]
+
+
+@pytest.mark.parametrize("equipment", ["auxHeat1","unknown","","fan"])
+async def test_heat_sample_breaks_on_intervening_equipment_before_refresh(engine,monkeypatch,equipment):
+    from unittest.mock import AsyncMock
+    e=engine
+    e.c.set_tunable("alert_heating_minutes",15)
+    monkeypatch.setattr(e.c,"async_request_refresh",AsyncMock())
+    await e.c.async_setup_listeners()
+    report(e)
+    await e.hass.async_block_till_done()
+    e.c.alerts.update(heat_data())
+    e.clock.value+=timedelta(minutes=14)
+    report(e,equipment=equipment)
+    report(e)
+    await e.hass.async_block_till_done()
+    e.clock.value+=timedelta(minutes=1)
+    assert not e.c.alerts.update(heat_data())["issues"]
+
+
+@pytest.mark.parametrize("cold",[True,False])
+async def test_refresh_does_not_renew_an_old_sample(engine,cold):
+    e=engine
+    e.c.set_tunable("alert_heating_minutes",15)
+    e.c.set_tunable("alert_cold_delay_minutes",15)
+    data={"windows_open":True} if cold else heat_data()
+    report(e)
+    e.c.alerts.update(data)
+    e.clock.value+=timedelta(minutes=14)
+    assert not e.c.alerts.update(data)["issues"]
+    e.clock.value+=timedelta(minutes=2)
+    report(e)
+    assert not e.c.alerts.update(data)["issues"]

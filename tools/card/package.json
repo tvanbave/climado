@@ -1,0 +1,11 @@
+{
+  "name": "climado-card-vendor",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "lit": "3.1.0"
+  }
+}

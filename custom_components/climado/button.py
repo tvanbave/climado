@@ -30,6 +30,7 @@ class _BaseButton(CoordinatorEntity, ButtonEntity):
     def __init__(self, coordinator: ClimadoCoordinator, entry: ConfigEntry, key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_extra_state_attributes = {"climado_key": key}
         self._attr_device_info = device_info(entry)
 
 

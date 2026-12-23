@@ -18,7 +18,7 @@ def report(e, entity, mode, **attrs):
 
 def setup(e, mode="off", aux="off", equipment="", action="idle"):
     e.entry.options.update(local_feedback_entity="climate.local", aux_heat_switch="switch.aux")
-    e.c._aux_entity = "switch.aux"
+    e.c._aux_entity = e.bind_aux("aux")
     report(e, "climate.test", mode, hvac_modes=["off", "heat", "cool"],
            equipment_running=equipment, hvac_action=action, temperature=21, preset_mode="temp")
     report(e, "climate.local", mode, hvac_action=action, temperature=21, current_temperature=20)

@@ -6,8 +6,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import pytest_asyncio
+from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import frame, entity_registry as er, device_registry as dr
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import frame
 from homeassistant.util import dt as dt_util
 
 from custom_components.climado.coordinator import ClimadoCoordinator
@@ -42,9 +45,35 @@ def clock(monkeypatch):
 async def engine(tmp_path, monkeypatch, clock):
     hass = HomeAssistant(str(tmp_path))
     frame.async_setup(hass)
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    await hass.config_entries.async_initialize()
     dr.async_setup(hass)
     await dr.async_load(hass)
     await er.async_load(hass)
+    # Lightweight registry for the unit tests. Full config-entry integration
+    # tests below the HA bootstrap exercise the real registry.
+    climate = SimpleNamespace(
+        platform="ecobee", domain="climate", entity_id="climate.test",
+        config_entry_id="account", device_id="device", unique_id="test", disabled_by=None,
+    )
+    entries = {climate.entity_id: climate}
+    registry = SimpleNamespace(async_get=entries.get)
+    monkeypatch.setattr("custom_components.climado.fuel.er", SimpleNamespace(
+        async_get=lambda _: registry,
+        async_entries_for_device=lambda _, device: [
+            entry for entry in entries.values() if entry.device_id == device
+        ],
+    ))
+
+    def bind_aux(name="ecobee_aux"):
+        entity = f"switch.{name}"
+        entries[entity] = SimpleNamespace(
+            platform="ecobee", domain="switch", entity_id=entity,
+            config_entry_id="account", device_id="device", unique_id="test_aux_heat_only",
+            disabled_by=None,
+        )
+        return entity
+
     hass.states.async_set("person.test", "home")
     hass.states.async_set("sensor.main", "23", {"unit_of_measurement": "°C"}, timestamp=clock.utcnow().timestamp())
     hass.states.async_set("sensor.bedroom", "25", {"unit_of_measurement": "°C"}, timestamp=clock.utcnow().timestamp())
@@ -71,12 +100,12 @@ async def engine(tmp_path, monkeypatch, clock):
             attrs.update(temperature=23.1, preset_mode=data["preset_mode"])
         elif service == "resume_program":
             attrs.update(preset_mode="home")
-        hass.states.async_set("climate.test", hass.states.get("climate.test").state, attrs)
+        hass.states.async_set("climate.test", hass.states.get("climate.test").state, attrs, timestamp=clock.utcnow().timestamp())
 
     service = AsyncMock(side_effect=echo)
     real_call = type(hass.services).async_call
     monkeypatch.setattr(type(hass.services), "async_call", service)
     yield SimpleNamespace(c=coordinator, hass=hass, clock=clock, service=service,
-                          echo=echo, timer=timer, entry=entry, real_call=real_call)
+                          echo=echo, bind_aux=bind_aux, registry=entries, timer=timer, entry=entry, real_call=real_call)
     await coordinator.async_unload()
     await hass.async_stop(force=True)

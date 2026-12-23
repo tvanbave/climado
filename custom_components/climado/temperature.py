@@ -7,6 +7,13 @@ from homeassistant.util import dt as dt_util
 INDOOR_MAX_AGE = timedelta(minutes=15)
 
 
+def celsius_supported(hass, climate_entity):
+    """Both the HA service unit and the displayed device limits must be Celsius."""
+    state = hass.states.get(climate_entity)
+    return (hass.config.units.temperature_unit == "°C"
+            and (not state or state.attributes.get("temperature_unit") in (None, "°C")))
+
+
 def temperature_reading(hass, entity_id, *, attribute=None, now=None):
     now = now or dt_util.utcnow()
     result = {"entity_id": entity_id, "value": None, "status": "not_configured",

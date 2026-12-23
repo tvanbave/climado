@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, CONF_HEAT_SLEEP_ENABLED
+from .const import CONF_HEAT_SLEEP_ENABLED, DOMAIN
 from .coordinator import ClimadoCoordinator
 from .entity import device_info
 
@@ -35,6 +35,7 @@ class _BaseSwitch(CoordinatorEntity, SwitchEntity, RestoreEntity):
         super().__init__(coordinator)
         self._key = key
         self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_extra_state_attributes = {"climado_key": key}
         self._attr_device_info = device_info(entry)
 
 
@@ -144,6 +145,7 @@ class ClimadoWindowsSwitch(_BaseSwitch):
     @property
     def extra_state_attributes(self):
         return {
+            "climado_key": self._key,
             "automatic_pause": self.coordinator.windows.automatic,
             "effective_pause": self.coordinator.windows.active,
         }

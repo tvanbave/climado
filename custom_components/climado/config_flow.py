@@ -10,33 +10,32 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from .advisory import validate_cost_config
-from .cost_config import cost_schema
-
 from .const import (
-    CONF_ALERTS_ENABLED,
     CONF_ALERT_NOTIFICATIONS,
+    CONF_ALERTS_ENABLED,
+    CONF_AUTO_WINDOWS,
+    CONF_AUX_HEAT_SWITCH,
     CONF_AWAY_DELAY,
     CONF_AWAY_TEMP,
     CONF_BEDROOM_TEMP_SENSOR,
     CONF_CLIMATE_ENTITY,
-    CONF_LOCAL_FEEDBACK_ENTITY,
     CONF_COMFORT_HOME,
-    CONF_HEATING_ENABLED,
-    CONF_AUX_HEAT_SWITCH,
-    CONF_OUTDOOR_TEMP_SENSOR,
     CONF_HEAT_COST,
+    CONF_HEATING_ENABLED,
+    CONF_LOCAL_FEEDBACK_ENTITY,
     CONF_MAIN_TEMP_SENSOR,
     CONF_NAME,
     CONF_NIGHT_END,
     CONF_NIGHT_START,
     CONF_OCCUPANCY_ENTITIES,
     CONF_ONPEAK_COAST,
+    CONF_OUTDOOR_TEMP_SENSOR,
     CONF_PREARRIVAL_LEAD,
     CONF_PREARRIVAL_ONLY_IF_ABOVE,
     CONF_PREARRIVAL_TARGET,
@@ -44,9 +43,8 @@ from .const import (
     CONF_PRECOOL_LEAD,
     CONF_PRESENCE_ENTITIES,
     CONF_VACATION_TEMP,
-    CONF_WORKDAY_SENSOR,
-    CONF_AUTO_WINDOWS,
     CONF_WINDOW_CONTACTS,
+    CONF_WORKDAY_SENSOR,
     DEFAULT_AWAY_DELAY,
     DEFAULT_AWAY_TEMP,
     DEFAULT_COMFORT_HOME,
@@ -63,6 +61,9 @@ from .const import (
     DOMAIN,
     STRUCTURAL_KEYS,
 )
+from .cost_config import cost_schema
+from .fuel import valid_aux_entity
+from .temperature import celsius_supported
 
 
 def _entity(domain, multiple: bool = False, device_class: str | list[str] | None = None):
@@ -122,6 +123,35 @@ def _build_schema(current: dict) -> vol.Schema:
     )
 
 
+OPTIONAL_DEVICES = (
+    CONF_LOCAL_FEEDBACK_ENTITY, CONF_BEDROOM_TEMP_SENSOR, CONF_WORKDAY_SENSOR,
+    CONF_AUX_HEAT_SWITCH, CONF_OUTDOOR_TEMP_SENSOR,
+)
+OPTIONAL_GROUPS = (CONF_PRESENCE_ENTITIES, CONF_OCCUPANCY_ENTITIES, CONF_WINDOW_CONTACTS)
+
+
+def _suggested(key, current):
+    """Omission means clear. Defaults would reinsert a removed picker value."""
+    suggestion = {"suggested_value": current[key]} if current.get(key) else {}
+    return vol.Optional(key, default=[] if key in OPTIONAL_GROUPS else vol.UNDEFINED,
+                        description=suggestion)
+
+
+def _selection_errors(hass, data, *, fixed=None):
+    climate = data.get(CONF_CLIMATE_ENTITY)
+    if fixed and fixed != climate:
+        return {CONF_CLIMATE_ENTITY: "thermostat_fixed"}
+    if climate and data.get(CONF_LOCAL_FEEDBACK_ENTITY) == climate:
+        return {CONF_LOCAL_FEEDBACK_ENTITY: "same_feedback_entity"}
+    if hass and climate:
+        if not celsius_supported(hass, climate):
+            return {CONF_CLIMATE_ENTITY: "unsupported_unit"}
+        aux = data.get(CONF_AUX_HEAT_SWITCH)
+        if aux and not valid_aux_entity(hass, climate, aux):
+            return {CONF_AUX_HEAT_SWITCH: "invalid_aux"}
+    return {}
+
+
 def _structural_schema(current: dict) -> vol.Schema:
     """Options-flow schema: only the structural entity pickers.
 
@@ -138,19 +168,19 @@ def _structural_schema(current: dict) -> vol.Schema:
         {
             vol.Required(CONF_NAME, default=dft(CONF_NAME, DEFAULT_NAME)): selector.TextSelector(),
             vol.Required(CONF_CLIMATE_ENTITY, default=dft(CONF_CLIMATE_ENTITY, None)): _entity("climate"),
-            vol.Optional(CONF_LOCAL_FEEDBACK_ENTITY, default=dft(CONF_LOCAL_FEEDBACK_ENTITY, None)): _entity("climate"),
+            _suggested(CONF_LOCAL_FEEDBACK_ENTITY, current): _entity("climate"),
             vol.Required(CONF_MAIN_TEMP_SENSOR, default=dft(CONF_MAIN_TEMP_SENSOR, None)): _entity("sensor", device_class="temperature"),
-            vol.Optional(CONF_BEDROOM_TEMP_SENSOR, default=dft(CONF_BEDROOM_TEMP_SENSOR, None)): _entity("sensor", device_class="temperature"),
-            vol.Optional(CONF_PRESENCE_ENTITIES, default=current.get(CONF_PRESENCE_ENTITIES, [])): _entity(["device_tracker", "person"], multiple=True),
-            vol.Optional(CONF_OCCUPANCY_ENTITIES, default=current.get(CONF_OCCUPANCY_ENTITIES, [])): _entity("binary_sensor", multiple=True),
-            vol.Optional(CONF_WORKDAY_SENSOR, default=dft(CONF_WORKDAY_SENSOR, None)): _entity("binary_sensor"),
+            _suggested(CONF_BEDROOM_TEMP_SENSOR, current): _entity("sensor", device_class="temperature"),
+            _suggested(CONF_PRESENCE_ENTITIES, current): _entity(["device_tracker", "person"], multiple=True),
+            _suggested(CONF_OCCUPANCY_ENTITIES, current): _entity("binary_sensor", multiple=True),
+            _suggested(CONF_WORKDAY_SENSOR, current): _entity("binary_sensor"),
             vol.Optional(CONF_AUTO_WINDOWS, default=current.get(CONF_AUTO_WINDOWS, False)): selector.BooleanSelector(),
-            vol.Optional(CONF_WINDOW_CONTACTS, default=current.get(CONF_WINDOW_CONTACTS, [])): _entity("binary_sensor", multiple=True, device_class=["door", "window", "opening"]),
+            _suggested(CONF_WINDOW_CONTACTS, current): _entity("binary_sensor", multiple=True, device_class=["door", "window", "opening"]),
             vol.Optional(CONF_HEATING_ENABLED, default=current.get(CONF_HEATING_ENABLED, False)): selector.BooleanSelector(),
             vol.Optional(CONF_ALERTS_ENABLED, default=current.get(CONF_ALERTS_ENABLED, True)): selector.BooleanSelector(),
             vol.Optional(CONF_ALERT_NOTIFICATIONS, default=current.get(CONF_ALERT_NOTIFICATIONS, True)): selector.BooleanSelector(),
-            vol.Optional(CONF_AUX_HEAT_SWITCH, default=dft(CONF_AUX_HEAT_SWITCH, None)): _entity("switch"),
-            vol.Optional(CONF_OUTDOOR_TEMP_SENSOR, default=dft(CONF_OUTDOOR_TEMP_SENSOR, None)): _entity("sensor", device_class="temperature"),
+            _suggested(CONF_AUX_HEAT_SWITCH, current): _entity("switch"),
+            _suggested(CONF_OUTDOOR_TEMP_SENSOR, current): _entity("sensor", device_class="temperature"),
             vol.Optional("configure_heat_cost", default=False): selector.BooleanSelector(),
         }
     )
@@ -163,11 +193,19 @@ class ClimadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict | None = None):
         if user_input is not None:
-            if user_input.get(CONF_LOCAL_FEEDBACK_ENTITY) and user_input.get(CONF_LOCAL_FEEDBACK_ENTITY) == user_input.get(CONF_CLIMATE_ENTITY):
-                return self.async_show_form(step_id="user", data_schema=_build_schema(user_input),
-                                            errors={CONF_LOCAL_FEEDBACK_ENTITY: "same_feedback_entity"})
-            await self.async_set_unique_id(user_input[CONF_CLIMATE_ENTITY])
+            if errors := _selection_errors(self.hass, user_input):
+                return self.async_show_form(step_id="user", data_schema=_build_schema(user_input), errors=errors)
+            entity = user_input[CONF_CLIMATE_ENTITY]
+            await self.async_set_unique_id(entity)
             self._abort_if_unique_id_configured()
+            registered = er.async_get(self.hass).async_get(entity)
+            for other in self._async_current_entries():
+                effective = {**other.data, **other.options}
+                if (effective.get(CONF_CLIMATE_ENTITY) == entity or
+                        registered and other.data.get("thermostat_registry_id") == registered.id):
+                    return self.async_abort(reason="already_configured")
+            if registered:
+                user_input = {**user_input, "thermostat_registry_id": registered.id}
             return self.async_create_entry(
                 title=user_input.get(CONF_NAME, DEFAULT_NAME), data=user_input
             )
@@ -186,34 +224,36 @@ class ClimadoOptionsFlow(config_entries.OptionsFlow):
         self._entry = config_entry
         self._pending_options = None
 
+    def _updated_options(self):
+        # Read the latest non-form settings on the last step. Other dashboards
+        # may have saved a different tariff or schedule while this dialog was open.
+        kept = {k: v for k, v in self._entry.options.items()
+                if k not in STRUCTURAL_KEYS or k == CONF_HEAT_COST}
+        return {**kept, **(self._pending_options or {})}
+
     async def async_step_init(self, user_input: dict | None = None):
         if user_input is not None:
-            if user_input.get(CONF_LOCAL_FEEDBACK_ENTITY) and user_input.get(CONF_LOCAL_FEEDBACK_ENTITY) == user_input.get(CONF_CLIMATE_ENTITY):
-                return self.async_show_form(step_id="init", data_schema=_structural_schema(user_input),
-                                            errors={CONF_LOCAL_FEEDBACK_ENTITY: "same_feedback_entity"})
+            current = {**getattr(self._entry, "data", {}), **self._entry.options}
+            fixed = current.get(CONF_CLIMATE_ENTITY)
+            if errors := _selection_errors(getattr(self, "hass", None), user_input, fixed=fixed):
+                values = {**user_input, CONF_CLIMATE_ENTITY: fixed or user_input.get(CONF_CLIMATE_ENTITY)}
+                return self.async_show_form(step_id="init", data_schema=_structural_schema(values), errors=errors)
             user_input = dict(user_input)
-            # Override an initial-setup value when the optional picker is cleared.
-            user_input.setdefault(CONF_LOCAL_FEEDBACK_ENTITY, None)
-            user_input.setdefault(CONF_WINDOW_CONTACTS, [])
+            for key in OPTIONAL_DEVICES:
+                user_input.setdefault(key, None)
+            for key in OPTIONAL_GROUPS:
+                user_input.setdefault(key, [])
             user_input.setdefault(CONF_AUTO_WINDOWS, False)
             configure_cost = user_input.pop("configure_heat_cost", False)
-            # Preserve non-form option keys (e.g. the saved rate plan) — replacing
-            # options wholesale with just the structural fields would silently
-            # wipe a custom schedule saved via climado.set_rate_plan.
-            preserved = {
-                k: v
-                for k, v in self._entry.options.items()
-                if k not in STRUCTURAL_KEYS or k == CONF_HEAT_COST
-            }
-            self._pending_options = {**preserved, **user_input}
+            self._pending_options = user_input
             if configure_cost:
                 return await self.async_step_heat_cost()
-            return self.async_create_entry(title="", data=self._pending_options)
+            return self.async_create_entry(title="", data=self._updated_options())
         current = {**self._entry.data, **self._entry.options}
         return self.async_show_form(step_id="init", data_schema=_structural_schema(current))
 
     async def async_step_heat_cost(self, user_input=None):
-        current = (self._pending_options or {}).get(CONF_HEAT_COST, {})
+        current = self._updated_options().get(CONF_HEAT_COST, {})
         errors = {}
         detail = ""
         if user_input is not None:
@@ -225,6 +265,6 @@ class ClimadoOptionsFlow(config_entries.OptionsFlow):
                 detail = str(err)
                 current = user_input
             else:
-                return self.async_create_entry(title="", data={**self._pending_options, CONF_HEAT_COST: user_input})
+                return self.async_create_entry(title="", data={**self._updated_options(), CONF_HEAT_COST: user_input})
         return self.async_show_form(step_id="heat_cost", data_schema=cost_schema(current), errors=errors,
                                     description_placeholders={"detail": detail})

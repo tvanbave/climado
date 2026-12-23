@@ -1,6 +1,8 @@
 """Mode-override select for Climado."""
 from __future__ import annotations
 
+from typing import ClassVar
+
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -27,7 +29,7 @@ class ClimadoElectricityPlanSelect(CoordinatorEntity, SelectEntity):
     _attr_has_entity_name = True
     _attr_name = "Electricity plan"
     _attr_icon = "mdi:transmission-tower"
-    _attr_options = ["ULO", "TOU"]
+    _attr_options: ClassVar[list[str]] = ["ULO", "TOU"]
 
     def __init__(self, coordinator, entry):
         super().__init__(coordinator)
@@ -67,7 +69,7 @@ class ClimadoModeSelect(CoordinatorEntity, SelectEntity, RestoreEntity):
     @property
     def extra_state_attributes(self):
         expires_at = self.coordinator.manual_mode_until
-        return {"expires_at": expires_at.isoformat() if expires_at else None}
+        return {"climado_key": "mode", "expires_at": expires_at.isoformat() if expires_at else None}
 
     async def async_select_option(self, option: str) -> None:
         self.coordinator.set_manual_mode(option)

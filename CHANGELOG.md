@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0b13 - Equipment confirmation and restart recovery
+
+- Pause scheduled actions during a reported native Ecobee vacation. Verify a
+  matching Climado hold before releasing it. Require Celsius for both seasons.
+- Share mode, source and idle checks across manual requests, automatic changes
+  and window restoration. Preserve five continuous minutes of equipment rest
+  after an automatic stop, including manual takeover and restarts.
+- Verify saved control records before dispatch, recheck conditions after storage
+  waits and require new matching mode and Aux reports for Heat. Bound service
+  waits, allow protective Off and surface unresolved requests without replay.
+- Protect active cycles during morning changeover, limit comfort retries and
+  distinguish saved, bounded, pending and confirmed temperatures.
+- Bind each entry to one thermostat. Validate the linked Ecobee Aux switch,
+  clear optional selections and leave automatic Away off without presence data.
+  Scope service calls and rate edits to one zone.
+- Resolve daylight-saving changes once, keep alert timers per sensor and
+  equipment source, and clean up failed setup before HA retries.
+- Serve the bundled Lit module locally. Match controls by role and HA device,
+  protect unsaved changes and reject stale schedule edits.
+
+Read the [upgrade and recovery guide](docs/releases/0.4.0b13.md) before installing.
+
 ## 0.4.0b12 - Morning Fuel Changeover and Sleep Heating Target
 
 - At the end of ULO, expire overnight holds before selecting fuel. When moving

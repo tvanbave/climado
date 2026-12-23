@@ -46,6 +46,7 @@ class ClimadoTime(CoordinatorEntity, RestoreEntity, TimeEntity):
         self._attr_name = name
         self._attr_icon = icon
         self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_extra_state_attributes = {"climado_key": key}
         self._attr_device_info = device_info(entry)
         self._attr_native_value = _parse(coordinator.opt(key, default))
 

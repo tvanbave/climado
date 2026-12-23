@@ -4,9 +4,10 @@ Presence‑aware, rate‑aware climate control for Home Assistant — an Alarmo�
 custom integration that mimics how Nest/ecobee handle Home/Away and temperature
 setting, with everything configurable from the UI (no YAML).
 
-> **Status: single zone, cooling season.** Backend + editable rate plan + shipped
-> Lovelace card are done (M1/M2). The bespoke sidebar panel (M3) and multi‑zone /
-> heating (M4) are future milestones.
+> **v0.4.0b13 prerelease.** One thermostat per zone. Heating targets and
+> provisional automatic fuel selection are separate opt-ins. Read the
+> [upgrade and recovery guide](docs/releases/0.4.0b13.md) before installation.
+> Enabled controls can act on the first evaluation after a restart.
 
 ## What it does
 - **Home/Away/Sleep/Vacation** state machine driven by your chosen presence and
@@ -15,21 +16,24 @@ setting, with everything configurable from the UI (no YAML).
 - **Configurable TOU/ULO rate engine** — pre‑cool before the expensive period and
   coast through it. Ships the **Ontario ULO** layout; the weekly schedule is
   shown read-only on the card by default, and on‑peak coast / pre‑cool are tunable.
-- **Native night handoff** — at the night window start, Climado activates the
-  ecobee's own **Sleep comfort setting** (a true closed loop on your bedroom
-  sensor that reaches target and cycles off). The overnight temperature is the
-  ecobee Sleep comfort's setpoint by default. For heating, the card also offers
-  a saved **Sleep** temperature and **Use Climado Sleep target** toggle. Set the
-  temperature before enabling the toggle; it then applies to both scheduled
-  and manually selected Sleep. Cooling continues using native Sleep comfort.
-- **Manual pre‑arrival ("Heading home")** — a button/service that pre‑cools ahead
-  of arrival; the button always engages, the service can be made conditional on
-  the house having drifted warm. Auto‑expires on arrival.
+- **Sleep** uses the thermostat's native Ecobee comfort setting and participating
+  sensors by default. Heating can use a saved temperature hold instead. Set
+  **Heating Sleep** before enabling **Use Climado Sleep target**.
+- **Heading home** can heat or cool ahead of arrival. The service supports
+  temperature thresholds. Control availability and safety checks still apply.
+- **Native vacation** pauses scheduled comfort, fuel switching and window actions
+  while Ecobee reports an active vacation. The Climado Vacation switch controls
+  a separate setpoint and cannot cancel the Ecobee event.
+
 - **Alarmo‑style entity pickers** — thermostat, sensors and phones are all chosen
   from filtered lists; no entity IDs are hardcoded.
 
 ## Requirements
-- An ecobee (or compatible single‑setpoint cooling) `climate` entity.
+- Home Assistant 2026.9 or later with Celsius units for HA and the thermostat.
+- An Ecobee `climate` entity. For heating-source commands, use its enabled
+  **Auxiliary heat only** switch from the same device and Ecobee account.
+- Numeric setpoints require valid minimum, maximum and temperature-step
+  attributes. Climado waits for the thermostat to report missing limits.
 - **ecobee Hold Duration set to "Until you change it"** so HA holds persist.
 - The ecobee **Sleep comfort setting** assigned to your bedroom sensor (verify:
   during Sleep, the thermostat's displayed temperature should track the bedroom
@@ -43,20 +47,23 @@ setting, with everything configurable from the UI (no YAML).
 3. **Settings → Devices & Services → Add Integration → Climado**, and pick your
    thermostat + sensors.
 
-Manual install: copy `custom_components/climado/` into your HA `config/custom_components/`
-and restart.
+For manual installation, put the full `custom_components/climado/` folder in
+the HA configuration directory, preserving its frontend and translations.
+Restart Home Assistant once. Avoid nesting two `custom_components` folders.
 
 ## Configuration
 **Initial setup** (Add Integration) collects the thermostat, temp sensors,
 presence (`device_tracker`/`person`), occupancy/motion (`binary_sensor`), workday
 sensor, plus starting values for all setpoints/timeouts/rate knobs.
 
-**After install**, every scalar setting lives as a **config-category `number`/`time`
-entity on the device** (Settings → Devices → Climado → *Configuration*) — adjust
-setpoints, away delay, night window + clamps, on-peak coast, pre-cool, and
-pre-arrival inline, no dialogs, and use them on dashboards/automations. The
-**options flow** (Configure) is slimmed to the structural entity pickers
-(thermostat / sensors / presence / occupancy / workday).
+Use the device's **Configuration** entities for setpoints, timing, rate offsets
+and the night window. Use **Configure** to change sensors, contacts and heating
+options. A different thermostat needs its own entry.
+
+Clearing an optional picker removes the previous assignment. Clearing the Aux
+picker restores discovery of the matching Ecobee switch. With no presence or
+occupancy sensors, the default is occupied and automatic Away stays off.
+An explicit Away or Vacation selection is still available.
 
 ### Priority ladder (how the setpoint is chosen)
 `vacation` › `manual away` › `pre‑arrival` › `away` (daytime, or overnight only if the house was already empty at the night boundary) ›
@@ -78,31 +85,52 @@ Departure timing and the current overnight Away decision survive restarts.
 Away delay starts when the last configured presence/occupancy source leaves;
 Away and pre-arrival expiry use scheduled deadlines.
 
-Climado waits for thermostat commands to be confirmed by reported state. Service
-errors retry after one minute; commands still unconfirmed after five minutes
-are retried without becoming false manual holds. Manual-change detection is
-paused while a command is pending, and for five minutes after a successful
-service call to accommodate delayed thermostat reports.
+Climado verifies each saved request before sending it. Mode and fuel requests
+expire after five minutes. An unconfirmed start is never retried automatically.
+An explicit Off can supersede an outstanding start. If the earlier call returns
+late, Climado checks for delayed activity for up to five minutes after it
+returns. It can reassert Off once. A fresh Off confirmation ends that check.
 
-The card refreshes when Home Assistant receives thermostat/temperature changes
-and shows pending or retrying commands. Ecobee's own polling and sensor handoff
-delays still apply. The effective-mode sensor also exposes `thermostat_target`,
-`control_temperature`, `thermostat_updated_at`, `command_pending`, and
-`command_error` for diagnostics. A pending Sleep target remains blank until
-Ecobee reports the Sleep preset, rather than displaying the previous target.
+Comfort commands have a separate budget of three attempts per target. A service
+error allows a retry after a minute. A silent mismatch allows a retry after five
+minutes. A newer external adjustment can end the pending request. If the budget
+runs out, check the thermostat and use **Resume** to try again. Disabling control
+releases only a still-matching, confirmed Climado hold with `resume_all: false`.
+An uncertain release requires checking the Ecobee schedule.
+
+The effective-mode sensor exposes `desired_target`, `target_limited`,
+`applied_setpoint`, `thermostat_target`, `command_pending`, `command_attempts`,
+`command_pending_since`, `command_error`, `hold_owned` and `release_pending`.
+The resolved-target sensor shows the bounded request. Native Sleep waits for
+preset confirmation before reporting its target. The card distinguishes a
+saved temperature from one the thermostat has applied.
+
+Daily schedules run once at the first occurrence of a repeated wall time.
+A missing wall time moves to the first valid minute after the gap. Durations
+such as equipment rest and pre-arrival use actual elapsed time.
 
 ## Entities created
 - `select.*_mode` — override (`auto`/`home`/`away`/`sleep`/`vacation`). Home and
   Sleep return to Auto at their next day/night boundary.
 - `switch.*_climado_control` — master enable. `switch.*_vacation` — vacation hold.
-- `button.*_heading_home_pre_cool`, `button.*_resume_clear_pre_cool`.
+- `button.*_heading_home_pre_cool`, `button.*_resume_clear_overrides`.
 - `sensor.*` — effective mode, control reason, resolved target, rate tier, presence.
 - `number.*` / `time.*` (Configuration category) — tunables: setpoints, away delay, night window, on-peak coast, pre-cool, pre-arrival. Heating Sleep is used only with **Use Climado Sleep target** enabled; otherwise Sleep remains the Ecobee comfort setting.
 
 ## Services
-- `climado.start_pre_arrival` (`lead_minutes?`, `target?`, `only_if_above?`, `force?`).
-- `climado.clear_pre_arrival`.
-- `climado.set_rate_plan` (`plan`: `{weekday, weekend}` of `[start, end, tier]` blocks; must cover 00–24 with no gaps/overlaps).
+
+Use `entry_id` from the effective-mode sensor's `system_control` attribute.
+The first three services accept an omitted entry ID only for a single configured
+zone. With multiple zones, missing or invalid targets fail before any change.
+
+| Action | Parameters and behavior |
+| --- | --- |
+| `climado.start_pre_arrival` | Optional `lead_minutes`, `target`, `force` and a seasonal threshold. Use `only_if_above` for cooling or `only_if_below` for heating. |
+| `climado.clear_pre_arrival` | Clears the selected zone's pre-arrival timer. |
+| `climado.set_rate_plan` | Send `plan` with `weekday` and `weekend` arrays of `[start, end, tier]`. Whole hours must cover 0–24 without gaps or overlaps. ULO only. Send the original `expected_plan` to reject concurrent changes. |
+| `climado.set_system_mode` | Requires `entry_id` and `hvac_mode`. Supply `heat_source` only for Heat. |
+| `climado.set_fuel_automation` | Requires `entry_id` and `enabled`. Cancelling a handoff can leave Heat off. |
+| `climado.recover_fuel_automation` | Requires `entry_id`. Checks fresh Heat, fuel, outdoor and configured local reports before restoring Automatic. This action sends no equipment or setpoint command. |
 
 ## Defaults
 Home 23.5 · Away 28 · Away delay 45 min · Night 23:00–07:00 · On‑peak coast +2.0 ·
@@ -114,9 +142,11 @@ and presence chips, mode buttons (auto/home/away/sleep/vacation), enable +
 vacation toggles, a **Heading home** pre-cool button, and a **TOU-style colored
 rate timeline** that automatically shows weekday or weekend/holiday rates.
 
-The card **ships with the integration and auto-loads** (served at
-`/climado_static/climado-card.js`) — no `www` copy or resource entry needed. Just
-add it to a dashboard:
+The integration registers the card and serves its bundled Lit module locally.
+There is no external JavaScript download or manual Lovelace resource to add.
+The card uses the selected device and `climado_key` metadata to find controls
+after a rename. Ambiguous actions are unavailable. An example follows.
+
 ```yaml
 type: custom:climado-card
 entity: select.climado_main_floor_mode   # any Climado entity; siblings auto-discovered
@@ -124,11 +154,10 @@ climate: climate.main_floor              # optional, shows current room temp
 ```
 (If "Custom element doesn't exist" shows right after updating, hard-refresh the browser.)
 
-For advanced custom schedules, enable `rate_editor: true`. Both schedules become
-editable: tap hours to change tier, then **Save rate plan**
-persists it via `climado.set_rate_plan` (weekday + weekend/holiday schedules). The
-card reads the live plan back from the rate-tier sensor, and **Reset** reverts to
-the saved plan. On-peak coast and pre-cool lead/depth remain device number entities.
+For advanced custom schedules, enable `rate_editor: true`. The editor opens only
+on a confirmed ULO schedule. Tap hours to change tiers, then **Save rate plan**.
+If another editor changes the source plan, **Reset** loads the latest schedule.
+Edits made during a save remain unsaved. The TOU preset is read-only.
 
 ## Electricity Plan And Price
 The card's **ULO / TOU** selector saves Climado's electricity plan. It changes
@@ -148,20 +177,11 @@ heating source. Returning to ULO does not automatically re-enable it. ULO
 heat-cost estimates are suppressed on TOU; they are separate from the published
 energy price shown on the card. Plan changes wait until any source handoff ends.
 
-## Roadmap
+## Release history
 
-- **Next feature release: proposed v0.4.0** Heating profiles and dual-fuel
-  readiness. Automatic heat-pump/gas selection is gated on verified equipment
-  details and controls. See the [heating release plan](docs/releases/0.4.0-heating-plan.md)
-  for scope, implementation order and acceptance checks. This is planned, not
-  part of the current cooling-only release.
-- Reliability first: regression tests and command/status diagnostics are included
-  in 0.3.15. See [CHANGELOG.md](CHANGELOG.md) for the release details.
-- **M2 [done]** Editable rate-plan schedules persisted via `climado.set_rate_plan`
-  (arbitrary hour→tier over the 4 standard tiers). Future: custom tiers/ranks, TOU preset.
-- **M3** Bespoke Lovelace panel incl. a TOU‑style colored rate grid editor.
-- **M4** Multi‑zone; seasonal profiles; live price entity; geofence/temperature
-  pre‑arrival; heating season.
+See the [changelog](CHANGELOG.md) for release history and the
+[heating plan](docs/releases/0.4.0-heating-plan.md) for the original acceptance
+criteria. The current prerelease still requires supervised hardware validation.
 
 ## Verifying after deploy
 ### Windows open
@@ -172,12 +192,16 @@ restarts and scheduled mode changes. Turn it off to restore the previous HVAC
 mode and resume Climado's existing control behavior. A thermostat that was
 already off stays off; Ecobee furnace-only selection is also preserved.
 
-The toggle is a manual pause, with no automatic timeout or temperature override.
-Resume, Home and Sleep do not cancel it; close the Windows open toggle explicitly.
-Current temperatures and electricity rate remain visible, along with status
-for pending or failed thermostat commands. Update through HACS, restart Home
-Assistant and refresh the dashboard. No thermostat changes occur merely from
-installing the feature.
+The manual toggle stays active until explicitly cleared. **Resume**, **Home**
+and **Sleep** leave it in place. Restoration requires fresh, idle Off reports
+from the cloud and any configured local thermostat. A saved Heat selection also
+requires a verified source. A protective Off can be repeated if a late start
+appears. A restoration start is sent at most once until reconciled.
+
+If restoration cannot be confirmed, check the thermostat. Select **Off** to
+discard the failed restore and wait for confirmation before choosing a mode.
+If the previous version left an uncertain restore, Climado requires this same
+manual check. An originally Off system stays Off.
 
 #### Automatic ventilation pause (0.4.0b4)
 
@@ -226,11 +250,10 @@ With the integration loaded:
   at the boundary it must not go `away` overnight).
 - Press **Heading home** and confirm `pre_arrival` engages and expires on arrival.
 
-## Development checks
-### Heating pre-release (0.4.0b1)
+## Heating and equipment controls
 
-Version v0.4.0b1 is a heating pre-release, not a stable release. Live equipment
-validation remains pending. It targets the tested HA 2026.9+ runtime.
+Heating support is a prerelease feature. Test changes under supervision.
+
 Existing installations remain cooling-only unless heating targets are
 explicitly enabled in Configure. Review the separate device Configuration
 numbers first: Heating Home (20 C), Away (17 C), Vacation (15 C), and pre-arrival
@@ -251,11 +274,9 @@ Climado day/night boundary. At the morning boundary, normal Home/Away logic
 resumes. Windows pauses, disabled control, fuel handoffs and heating opt-out
 continue to block heating commands.
 
-Heating currently requires Celsius thermostat units. It follows the selected
-`heat` mode and leaves fuel selection untouched; `heat_cool` is unsupported.
-No heating rate offsets or automatic furnace fallback are provided. Turning
-off heating support releases Climado's hold via Ecobee's native resume service;
-that does not reset or change a manually selected Aux source.
+Heating targets follow the selected `heat` mode. Automatic targets are suspended
+in `heat_cool`. Rate offsets apply to cooling only. Turning off heating control
+uses the same verified hold-release rules as the master switch.
 
 The existing pre-arrival button ID is retained. In heating mode it uses the
 heating target; the service accepts `only_if_below` instead of cooling's
@@ -298,11 +319,13 @@ equipment protections, not a validated automatic dual-fuel handoff controller.
 Heating target automation remains separately opt-in; these manual mode controls
 do not enable it. Older installed backends do not show unsupported controls.
 
-Pending manual system requests are saved before sending and restored after an
-HA restart without replaying the command. Storage failures prevent new mode
-commands. Windows open cancels a pending manual request and retains pause
-ownership. The card has expandable Heating targets using the existing number
-entities, and distinguishes System off from Control disabled and Waiting.
+Climado verifies a saved request and checks the equipment again immediately
+before dispatch. It waits at most 15 seconds for a thermostat service call
+to return. A timeout leaves delivery uncertain. Both cloud-only and local-assisted
+Heat confirmation need a new matching Aux report after the request. A previous
+reading, even if recent, cannot confirm the fuel. An expired or mismatched
+request blocks comfort until a confirmed Off or an eligible explicit recovery.
+See the [recovery guide](docs/releases/0.4.0b13.md).
 
 ### Optional local feedback (0.4.0b2)
 
@@ -333,15 +356,15 @@ once more about three minutes later, within a five-minute window. Requests are
 coalesced across commands and spaced at least three minutes apart. The public
 `homeassistant.update_entity` service respects integration throttling, so it
 does not guarantee a new cloud report. Refresh failures are separate from
-command failures and never cause an additional HVAC command. Existing comfort
-target retry behavior is unchanged. Unloading cancels pending reads.
+command failures. A read failure alone never causes an HVAC retry. Unloading
+cancels pending reads.
 
 ### Heating alerts
 
 Monitoring and HA notifications default to enabled and can be independently
 disabled in Configure. Thresholds are Configuration number entities:
 
-- Windows open and any fresh configured indoor sensor below 16 C for 10 minutes.
+- Windows open with the same fresh indoor sensor below 16 °C for 10 minutes.
 - Thermostat command failure or a manual mode request unconfirmed after five minutes.
 - Reported continuous heating for 60 minutes with less than 0.3 C rise, while
   still more than 0.5 C below target.
@@ -410,12 +433,18 @@ the card's Heating source row. Press it again to disable this policy. The
   current heating cycle ends. This is a preference, not an immediate cutoff.
 - Confirm Off and idle equipment, wait five continuous minutes with valid
   feedback, then send one start command. Recheck weather and tier before start.
-  Ecobee confirms fuel; generic HomeKit Heat never confirms the heating source.
+  The same continuous rest applies to manual and window starts following the
+  automatic stop. Activity, lost feedback or a restart renews the wait.
+  Generic HomeKit Heat cannot confirm the heating source.
+- At the end of ultra-low pricing, defer an automatic Home increase while the
+  heat pump is running. Before a switch, missing telemetry gets one five-minute
+  grace period. If reports remain missing, allow ordinary comfort when there
+  is no fresh evidence of a running cycle. Existing control guards still apply.
 - Fresh Celsius outdoor data (under 15 minutes) and mode/fuel data (under 10
   minutes) are required. Missing data holds the current source. If local
   feedback is configured, it must also be fresh and agree with cloud mode.
-- Windows pause and disabled Climado heating control take precedence. Explicit
-  manual system commands disable Automatic. A manual fuel/mode change observed
+- Windows pause and disabled Climado heating control take precedence. An accepted
+  manual mode change disables Automatic. A manual fuel/mode change observed
   outside a transition also disables it.
 - Requests are persisted before sending, with no automatic command retry.
   Restart during a handoff or an interrupted/failed handoff disables Automatic
@@ -440,5 +469,18 @@ node --input-type=module --check < custom_components/climado/frontend/climado-ca
 node --test tests/card.test.mjs
 ```
 
-The tests use Home Assistant's state machine, storage and coordinator with
-simulated thermostat responses; they never control a live device.
+The automated tests run against HA with simulated equipment. To include browser
+checks, install Playwright and Chrome, then pass the synthetic HA fixture from
+the lifecycle test to the browser script. Use a fresh temporary directory
+because pytest clears its base directory before running.
+
+```sh
+tmp_dir=$(mktemp -d)
+python -m pytest -q tests/test_lifecycle.py -k test_card_fixture_from_real_ha --basetemp "$tmp_dir/run"
+node tests/card.browser.cjs "$(find "$tmp_dir/run" -name ha-card-fixture.json -type f -print -quit)"
+```
+
+Set `PLAYWRIGHT_MODULE` when Playwright is installed outside the checkout.
+The browser script intercepts requests locally. To rebuild the bundled Lit module
+from the pinned lockfile, run `npm ci --ignore-scripts` followed by `npm run build`
+inside `tools/card`. Commit both generated files together.

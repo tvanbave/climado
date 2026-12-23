@@ -12,12 +12,15 @@ pre-cool knobs are user-tunable. M2/M3 generalize to a fully editable plan.
 All offsets here are expressed in COOLING orientation:
     positive offset  => warmer target (coast)
     negative offset  => cooler target (pre-cool)
-A heating implementation later flips the sign.
+Heating profiles use zero offsets.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from itertools import pairwise
+
+from .schedule import instant, wall_time
 
 
 @dataclass(frozen=True)
@@ -43,30 +46,24 @@ class RatePlan:
     def _blocks(self, is_workday: bool) -> list[tuple[time, time, str]]:
         return self.weekday if is_workday else self.weekend
 
+    def transitions(self, when, is_workday):
+        """A skipped block and its successor can share the same instant."""
+        return {
+            wall_time(when.date(), start, when.tzinfo): self.tiers[tier_id]
+            for start, _end, tier_id in self._blocks(is_workday)
+        }
+
     def tier_at(self, when: datetime, is_workday: bool) -> Tier:
-        """Return the active tier at ``when``."""
-        t = when.time()
-        for start, end, tier_id in self._blocks(is_workday):
-            if start <= t < end:
-                return self.tiers[tier_id]
-        # Fallback to the last block (covers the 23:59:59 boundary edge).
-        return self.tiers[self._blocks(is_workday)[-1][2]]
+        point = instant(when)
+        return next(tier for start, tier in reversed(self.transitions(when, is_workday).items())
+                    if start <= point)
 
     def next_higher_boundary(self, when: datetime, is_workday: bool):
-        """Next upcoming block today whose tier ranks higher than the current.
-
-        Returns ``(tier, seconds_until_start)`` or ``None``.
-        """
-        current = self.tier_at(when, is_workday)
-        t = when.time()
-        for start, end, tier_id in self._blocks(is_workday):
-            if start > t:
-                tier = self.tiers[tier_id]
-                if tier.rank > current.rank:
-                    start_dt = when.replace(
-                        hour=start.hour, minute=start.minute, second=0, microsecond=0
-                    )
-                    return tier, (start_dt - when).total_seconds()
+        """Return the next more expensive tier today and elapsed seconds to it."""
+        current, point = self.tier_at(when, is_workday), instant(when)
+        for start, tier in self.transitions(when, is_workday).items():
+            if start > point and tier.rank > current.rank:
+                return tier, (start - point).total_seconds()
         return None
 
 
@@ -131,9 +128,11 @@ def normalize_schedule(rows) -> list[list]:
     """
     out: list[list] = []
     for row in rows:
-        if len(row) != 3:
+        if not isinstance(row, (tuple, list)) or len(row) != 3:
             raise ValueError(f"rate block must be [start, end, tier]: {row!r}")
-        start, end, tid = int(row[0]), int(row[1]), str(row[2])
+        start, end, tid = row
+        if any(type(value) is not int for value in (start, end)):
+            raise ValueError("Rate boundaries must be whole hours from 0 to 24")
         if tid not in KNOWN_TIERS:
             raise ValueError(f"unknown tier {tid!r}")
         if not (0 <= start < end <= 24):
@@ -144,7 +143,7 @@ def normalize_schedule(rows) -> list[list]:
     out.sort(key=lambda r: r[0])
     if out[0][0] != 0 or out[-1][1] != 24:
         raise ValueError("schedule must cover 00:00-24:00")
-    for prev, nxt in zip(out, out[1:]):
+    for prev, nxt in pairwise(out):
         if nxt[0] != prev[1]:
             raise ValueError(f"schedule gap/overlap at hour {nxt[0]}")
     return out
@@ -155,8 +154,8 @@ def plan_from_schedule(weekday, weekend, onpeak_coast, precool_lead, precool_dep
     blocks = lambda rows: [(_hour_to_time(s), _hour_to_time(e), t) for s, e, t in rows]
     return RatePlan(
         tiers=_tiers(onpeak_coast, precool_lead, precool_depth),
-        weekday=blocks(weekday),
-        weekend=blocks(weekend),
+        weekday=blocks(normalize_schedule(weekday)),
+        weekend=blocks(normalize_schedule(weekend)),
     )
 
 

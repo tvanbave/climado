@@ -12,7 +12,7 @@ from custom_components.climado.coordinator import ClimadoCoordinator
 
 def thermostat(engine, **attrs):
     old = engine.hass.states.get("climate.test")
-    engine.hass.states.async_set("climate.test", old.state, {**old.attributes, **attrs})
+    engine.hass.states.async_set("climate.test", old.state, {**old.attributes, **attrs}, timestamp=engine.clock.utcnow().timestamp())
 
 
 async def test_equal_sleep_and_home_target_exits_preset(engine):
@@ -265,8 +265,8 @@ async def test_thermostat_attribute_and_temperature_events_refresh(engine, monke
 
 async def test_disable_releases_immediately_and_retries_failure(engine, monkeypatch):
     engine.c.set_manual_mode("sleep")
-    engine.service.side_effect = None
     await engine.c._async_update_data()
+    assert engine.c.comfort.owned == ("preset", "sleep")
     engine.c.enabled = False
     monkeypatch.setattr(type(engine.hass.services), "has_service", lambda *a: True)
     engine.service.side_effect = RuntimeError("offline")

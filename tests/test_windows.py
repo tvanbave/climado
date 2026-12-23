@@ -1,31 +1,42 @@
 """Window pause uses simulated services only, never real equipment."""
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_components.climado.coordinator import ClimadoCoordinator
-from custom_components.climado.window_contacts import WindowContacts
 from custom_components.climado.switch import ClimadoWindowsSwitch
+from custom_components.climado.window_contacts import WindowContacts
+
+
+def window_report(e, mode=None, aux=None):
+    old = e.hass.states.get("climate.test")
+    stamp = e.clock.utcnow().timestamp()
+    e.hass.states.async_set("climate.test", mode or old.state, {
+        **old.attributes, "fan_mode": "auto", "fan_min_on_time": 45,
+        "hvac_modes": ["off", "heat", "cool", "heat_cool"], "equipment_running": "",
+    }, timestamp=stamp)
+    current = e.hass.states.get("switch.test_aux")
+    e.hass.states.async_set("switch.test_aux", aux or current.state, timestamp=stamp)
 
 
 @pytest.fixture
-def window_engine(engine, monkeypatch):
-    monkeypatch.setattr(engine.c.windows, "_aux_entity", lambda: "switch.test_aux")
-    engine.hass.states.async_set("switch.test_aux", "off")
-    old = engine.hass.states.get("climate.test")
-    engine.hass.states.async_set("climate.test", old.state, {
-        **old.attributes, "fan_mode": "auto", "fan_min_on_time": 45,
-    })
+def window_engine(engine):
+    engine.entry.options["aux_heat_switch"] = engine.c._aux_entity = engine.bind_aux("test_aux")
+    engine.c.windows.aux_entity = engine.c._aux_entity
+    engine.hass.services.async_register("climate", "set_hvac_mode", AsyncMock())
+    engine.hass.services.async_register("switch", "turn_on", AsyncMock())
+    window_report(engine, aux="off")
+
     async def echo(domain, service, data, **kwargs):
-        if service == "set_hvac_mode":
-            old = engine.hass.states.get("climate.test")
-            engine.hass.states.async_set("climate.test", data["hvac_mode"], old.attributes)
-            engine.hass.states.async_set("switch.test_aux", "off")
-        elif domain == "switch":
-            assert service == "turn_on"
-            old = engine.hass.states.get("climate.test")
-            engine.hass.states.async_set("climate.test", "heat", old.attributes)
-            engine.hass.states.async_set(data["entity_id"], "on")
+        if service == "set_hvac_mode" or domain == "switch":
+            engine.clock.value += timedelta(milliseconds=1)
+            if domain == "switch":
+                assert service == "turn_on"
+                assert data["entity_id"] == "switch.test_aux"
+                window_report(engine, "heat", "on")
+            else:
+                window_report(engine, data["hvac_mode"], "off")
         else:
             await engine.echo(domain, service, data, **kwargs)
     engine.service.side_effect = echo
@@ -62,8 +73,8 @@ async def test_resume_restores_mode_and_current_target(window_engine):
 
 async def test_already_off_stays_off_on_resume(window_engine):
     e = window_engine
-    old = e.hass.states.get("climate.test")
-    e.hass.states.async_set("climate.test", "off", old.attributes)
+    e.clock.value += timedelta(seconds=1)
+    window_report(e, "off")
     await e.c.async_set_windows_open(True)
     await e.c.async_set_windows_open(False)
     assert e.hass.states.get("climate.test").state == "off"
@@ -90,7 +101,7 @@ async def test_furnace_only_restored_without_aux_off_toggle(window_engine):
     e = window_engine
     old = e.hass.states.get("climate.test")
     e.hass.states.async_set("climate.test", "heat", old.attributes)
-    e.hass.states.async_set("switch.test_aux", "on")
+    window_report(e, "heat", "on")
     await e.c.async_set_windows_open(True)
     await e.c.async_set_windows_open(False)
     assert e.hass.states.get("switch.test_aux").state == "on"
@@ -122,7 +133,7 @@ async def test_unconfirmed_restore_blocks_all_target_writes(window_engine):
     assert e.c.data["windows_restoring"]
     assert e.c.data["target"] is None
     assert e.c.data["windows_restoration"] == {
-        "mode": "cool", "heat_source": None, "phase": "paused",
+        "mode": "cool", "heat_source": None, "phase": "starting",
     }
     await e.c._async_update_data()
     assert e.service.call_count == 1
@@ -134,6 +145,7 @@ async def test_disabled_control_does_not_cancel_window_pause(window_engine):
     e.c.enabled = False
     await e.c.async_set_windows_open(True)
     e.clock.set("2026-09-07T23:00:00")
+    window_report(e)
     await e.c._async_update_data()
     assert e.c.windows.active
     assert e.hass.states.get("climate.test").state == "off"
@@ -174,8 +186,8 @@ async def test_close_during_pending_off_restores_original_mode(window_engine):
     await e.c.async_set_windows_open(True)
     assert e.c.data["windows_pending"]
     # Late off report arrives before the explicit close request is processed.
-    old = e.hass.states.get("climate.test")
-    e.hass.states.async_set("climate.test", "off", old.attributes)
+    e.clock.value += timedelta(seconds=1)
+    window_report(e, "off")
     e.service.side_effect = e.window_echo
     await e.c.async_set_windows_open(False)
     assert e.hass.states.get("climate.test").state == "cool"
@@ -191,8 +203,8 @@ async def test_close_before_off_confirmation_waits_then_restores(window_engine):
     assert e.c.data["windows_restoring"]
     assert e.service.call_count == 1
     assert e.c.data["target"] is None
-    old = e.hass.states.get("climate.test")
-    e.hass.states.async_set("climate.test", "off", old.attributes)
+    e.clock.value += timedelta(seconds=1)
+    window_report(e, "off")
     e.service.side_effect = e.window_echo
     await e.c._async_update_data()
     assert e.hass.states.get("climate.test").state == "cool"
@@ -204,13 +216,15 @@ async def test_heating_window_pause_spans_sleep_expiry_and_restores_current_targ
     e = window_engine
     e.entry.options["heating_enabled"] = True
     e.c._aux_entity = "switch.test_aux"
-    e.hass.states.async_set("switch.test_aux", "on" if gas else "off")
+    window_report(e, aux="on" if gas else "off")
     old = e.hass.states.get("climate.test")
     e.hass.states.async_set("climate.test", "heat", {**old.attributes, "temperature_unit": "°C"})
     e.clock.set("2026-09-07T23:00:00")
+    window_report(e)
     e.c.set_manual_mode("sleep")
     await e.c.async_set_windows_open(True)
     e.clock.set("2026-09-08T07:00:00")
+    window_report(e)
     await e.c._async_update_data()
     assert e.c.manual_mode == "auto"
     assert e.hass.states.get("climate.test").state == "off"
@@ -280,8 +294,9 @@ async def test_brief_patio_use_and_other_doors_do_not_pause(auto_windows):
 
 
 async def test_brief_closure_resets_open_delay_even_between_refreshes(auto_windows):
-    from homeassistant.core import Event
     from unittest.mock import AsyncMock, patch
+
+    from homeassistant.core import Event
 
     e = auto_windows
     await e.c._async_update_data()
@@ -419,7 +434,7 @@ async def test_auto_restore_preserves_off_or_heating_source(auto_windows, mode, 
     e.c._aux_entity = "switch.test_aux"
     old = e.hass.states.get("climate.test")
     e.hass.states.async_set("climate.test", mode, {**old.attributes, "temperature_unit": "°C"})
-    e.hass.states.async_set("switch.test_aux", "on" if gas else "off")
+    window_report(e, aux="on" if gas else "off")
     await pause_automatically(e)
     await contact(e, CONTACTS[0], "off")
     e.clock.value += timedelta(minutes=2)
@@ -505,8 +520,8 @@ async def test_auto_close_waits_for_off_confirmation(auto_windows):
     assert data["windows_restoring"]
     assert e.c.windows.restore["mode"] == "cool"
     assert e.service.call_count == 1
-    old = e.hass.states.get("climate.test")
-    e.hass.states.async_set("climate.test", "off", old.attributes)
+    e.clock.value += timedelta(seconds=1)
+    window_report(e, "off")
     e.service.side_effect = e.window_echo
     await e.c._async_update_data()
     assert not e.c.windows.busy
@@ -514,7 +529,8 @@ async def test_auto_close_waits_for_off_confirmation(auto_windows):
 
 
 async def test_contact_listener_is_registered_and_removed(auto_windows):
-    from unittest.mock import Mock, patch, AsyncMock
+    from unittest.mock import AsyncMock, Mock, patch
+
     from homeassistant.core import Event
 
     e = auto_windows
@@ -561,3 +577,80 @@ async def test_restore_intent_is_exposed_without_claiming_confirmation(window_en
     assert e.c.windows.restoration["heat_source"] == source
     e.c.windows.restore = None
     assert e.c.windows.restoration is None
+
+@pytest.mark.parametrize("during", ["owner","restore","system"])
+async def test_reopen_while_writing_requires_another_full_close_delay(auto_windows,monkeypatch,during):
+    e=auto_windows
+    await pause_automatically(e)
+    await contact(e,CONTACTS[0],"off")
+    e.clock.value+=timedelta(minutes=2)
+    changed=False
+    w=e.c.windows
+    original=w._save
+    system=e.c.system.async_save
+    def reopen():
+        nonlocal changed
+        if not changed:
+            e.hass.states.async_set(CONTACTS[0],"on")
+            e.c.window_contacts.observe(CONTACTS[0],"on")
+            changed=True
+    async def saving_pause():
+        await original()
+        if (during=="owner" and not w.active) or (during=="restore" and w.restore and w.restore["phase"]=="starting"):
+            reopen()
+    async def saving_request():
+        await system()
+        if during=="system" and e.c.system.pending:
+            reopen()
+    with monkeypatch.context() as m:
+        m.setattr(w,"_save",saving_pause)
+        m.setattr(e.c.system,"async_save",saving_request)
+        await e.c.async_refresh()
+    assert changed and e.c._hvac_mode()=="off" and e.service.await_count==1
+    assert w.busy and w.restore["phase"]=="paused"
+    await e.c.async_refresh()
+    assert w.automatic
+    await contact(e,CONTACTS[0],"off")
+    e.clock.value+=timedelta(seconds=119)
+    await e.c.async_refresh()
+    assert w.automatic and e.service.await_count==1
+    e.clock.value+=timedelta(seconds=1)
+    await e.c.async_refresh()
+    assert not w.busy and e.c._hvac_mode()=="cool"
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_final_window_record_failure_never_replays_confirmed_start(window_engine, monkeypatch, restart):
+    e = window_engine
+    await e.c.async_set_windows_open(True)
+    assert e.c.windows.restore["phase"] == "paused"
+    save = e.c.windows._save
+
+    async def interrupt():
+        if e.c.windows.restore is None:
+            raise OSError("cannot retire window record")
+        await save()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(e.c.windows, "_save", interrupt)
+        await e.c.async_set_windows_open(False)
+        assert e.c.windows.restore["phase"] == "starting"
+        assert e.c.windows.error and e.c._hvac_mode() == "cool"
+        assert e.service.await_count == 2
+    c = e.c
+    if restart:
+        await c.async_unload()
+        c = ClimadoCoordinator(e.hass, e.entry)
+        await c.async_restore_runtime()
+    try:
+        await c.async_refresh()
+        assert e.service.await_count == 2
+        if restart:
+            assert c.windows.can_abandon and c.data["heating_alerts"]["issues"]
+            await c.async_set_system_mode("off")
+            assert c._hvac_mode() == "off" and not c.windows.busy
+            assert e.service.await_count == 3
+        else:
+            assert not c.windows.busy
+    finally:
+        if restart:
+            await c.async_unload()

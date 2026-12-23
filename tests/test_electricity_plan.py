@@ -6,7 +6,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 
-from custom_components.climado.rate import default_tou_plan, electricity_price
+from custom_components.climado.rate import (
+    default_tou_plan,
+    default_ulo_plan,
+    electricity_price,
+)
 from custom_components.climado.select import ClimadoElectricityPlanSelect
 
 ZONE = ZoneInfo("America/Toronto")
@@ -103,3 +107,49 @@ async def test_tou_cannot_enable_ulo_temperature_policy(engine):
     with pytest.raises(ServiceValidationError, match="ULO"):
         await engine.c.auto_fuel.set_enabled(True)
     engine.service.assert_not_called()
+
+
+def test_ontario_hour_profiles_and_dated_prices():
+    """Independent hourly cross-check for workday and nonworkday inputs."""
+    zone = ZoneInfo("America/Toronto")
+    ulo = default_ulo_plan(0, 0, 0)
+    price_sets = [
+        {"ultra_low": 0.039, "off_peak": 0.098, "mid_peak": 0.157, "on_peak": 0.391},
+        {"ultra_low": 0.037, "off_peak": 0.091, "mid_peak": 0.146, "on_peak": 0.377},
+    ]
+    for d in range(365):
+        date = datetime(2026, 1, 1, tzinfo=zone) + timedelta(days=d)
+        tou = default_tou_plan(date)
+        new = date.month >= 11
+        summer = date.month in range(5, 11)
+        for h in range(24):
+            at = date + timedelta(hours=h, minutes=30)
+            for workday in (True, False):
+                overnight = h < 7 or h == 23
+                expected = (
+                    "ultra_low"
+                    if overnight
+                    else "off_peak"
+                    if not workday
+                    else "on_peak"
+                    if h in range(16, 21)
+                    else "mid_peak"
+                )
+                assert ulo.tier_at(at, workday).tier_id == expected
+                assert (
+                    electricity_price("ULO", expected, at)["per_kwh"]
+                    == price_sets[int(new)][expected]
+                )
+                if not workday or h < 7 or h >= 19:
+                    expected = "off_peak"
+                else:
+                    expected = "on_peak" if (11 <= h < 17) == summer else "mid_peak"
+                assert tou.tier_at(at, workday).tier_id == expected
+                expected_price = (
+                    (0.189 if new else 0.203)
+                    if expected == "on_peak"
+                    else price_sets[int(new)][expected]
+                )
+                assert (
+                    electricity_price("TOU", expected, at)["per_kwh"] == expected_price
+                )

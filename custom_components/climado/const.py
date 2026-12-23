@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "climado"
-VERSION = "0.4.0b12"
+VERSION = "0.4.0b13"
 
 PLATFORMS = [
     Platform.SELECT,
@@ -87,10 +87,6 @@ DEFAULT_PRECOOL_DEPTH = 2.0
 DEFAULT_PREARRIVAL_LEAD = 120
 DEFAULT_PREARRIVAL_TARGET = 23.0
 DEFAULT_PREARRIVAL_ONLY_IF_ABOVE = 25.0
-
-# ecobee cooling-range fallback (used only if the climate entity omits min/max)
-DEVICE_COOL_MIN = 18.5
-DEVICE_COOL_MAX = 33.5
 
 # ---- Modes ----
 MODE_AUTO = "auto"

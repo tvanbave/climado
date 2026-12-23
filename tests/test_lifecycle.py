@@ -1,0 +1,806 @@
+"""Isolated HA config-entry tests. Run from the checkout root, with no live devices.
+
+The integration is discovered in a temp directory. Static routes are registered
+in memory without binding a port. Thermostat calls are recorded locally.
+"""
+
+import asyncio
+import shutil
+from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import AsyncMock
+
+import pytest
+from homeassistant import bootstrap, config_entries, loader
+from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL, UrlManager
+from homeassistant.components.http.server import (
+    KEY_ALLOW_CONFIGURED_CORS,
+    HomeAssistantHTTP,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+
+import custom_components.climado as module
+
+
+@pytest.fixture
+async def station(tmp_path):
+    shutil.copytree(
+        Path.cwd() / "custom_components" / "climado",
+        tmp_path / "custom_components" / "climado",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    hass = HomeAssistant(str(tmp_path))
+    hass.config.skip_pip = True
+    loader.async_setup(hass)
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    assert await bootstrap.async_load_base_functionality(hass)
+    hass.config.components.add("climado")
+    hass.http = HomeAssistantHTTP(hass, None, None, None, None, 0, [], "modern")
+    hass.http.app[KEY_ALLOW_CONFIGURED_CORS] = lambda route: None
+    hass.data[DATA_EXTRA_MODULE_URL] = UrlManager(lambda *args: None, [])
+    hass.states.async_set(
+        "climate.test",
+        "cool",
+        {
+            "hvac_modes": ["heat", "cool", "off"],
+            "min_temp": 7,
+            "max_temp": 35,
+            "target_temp_step": 0.5,
+            "temperature": 23.5,
+            "current_temperature": 22.5,
+            "preset_mode": "temp",
+            "equipment_running": "",
+            "hvac_action": "idle",
+        },
+    )
+    hass.states.async_set("sensor.main", "23", {"unit_of_measurement": "°C"})
+    hass.states.async_set("person.test", "home")
+    calls = []
+
+    async def record(call):
+        calls.append((call.domain, call.service, dict(call.data)))
+
+    for domain, service in [
+        ("climate", "set_temperature"),
+        ("climate", "set_preset_mode"),
+        ("climate", "set_hvac_mode"),
+        ("ecobee", "resume_program"),
+    ]:
+        hass.services.async_register(domain, service, record)
+    try:
+        yield hass, calls
+    finally:
+        for en in hass.config_entries.async_entries("climado"):
+            if en.state == config_entries.ConfigEntryState.LOADED:
+                await hass.config_entries.async_unload(en.entry_id)
+        await hass.async_stop(force=True)
+
+
+def make_entry(climate="climate.test", name="Test", **overrides):
+    return config_entries.ConfigEntry(
+        version=1,
+        minor_version=1,
+        domain="climado",
+        title=name,
+        source="user",
+        unique_id=climate,
+        discovery_keys=MappingProxyType({}),
+        subentries_data=[],
+        data={
+            "name": name,
+            "climate_entity": climate,
+            "main_temp_sensor": "sensor.main",
+            "presence_entities": ["person.test"],
+            "night_start": "00:00:00",
+            "night_end": "00:00:00",
+            "onpeak_coast_offset": 0,
+            "precool_depth": 0,
+            **overrides,
+        },
+        options={},
+    )
+
+
+async def test_real_ha(station):
+    hass, calls = station
+    en = make_entry()
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    assert en.state is config_entries.ConfigEntryState.LOADED
+    states = {s.entity_id: s.state for s in hass.states.async_all() if "climado" in s.entity_id}
+    assert len(states) == 44
+    for entity in states:
+        assert hass.states.get(entity).attributes.get("climado_key"), entity
+    assert f"{module.CARD_URL}?v={module.VERSION}" in hass.data[DATA_EXTRA_MODULE_URL].urls
+    assert any(
+        resource.canonical == "/climado_static" for resource in hass.http.app.router.resources()
+    )
+    assert hass.data["climado"][en.entry_id].data["mode"] == "home"
+    assert not calls
+    opt = await hass.config_entries.options.async_init(en.entry_id)
+    assert opt["type"] == "form"
+    assert await hass.config_entries.async_reload(en.entry_id)
+    await hass.async_block_till_done()
+    assert set(states) == {s.entity_id for s in hass.states.async_all() if "climado" in s.entity_id}
+    assert not calls
+    assert await hass.config_entries.async_unload(en.entry_id)
+    assert not hass.services.has_service("climado", "set_system_mode")
+
+
+async def bind_thermostat(hass):
+    """Create Ecobee registry entries without starting any network platform."""
+    ecobee = config_entries.ConfigEntry(
+        version=1,
+        minor_version=1,
+        domain="ecobee",
+        title="Ecobee",
+        source="user",
+        unique_id="account",
+        discovery_keys=MappingProxyType({}),
+        subentries_data=[],
+        data={},
+        options={},
+    )
+    hass.config_entries._entries[ecobee.entry_id] = ecobee
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=ecobee.entry_id,
+        identifiers={("ecobee", "unit")},
+    )
+    registry = er.async_get(hass)
+    attrs = dict(hass.states.get("climate.test").attributes)
+    hass.states.async_remove("climate.test")
+    thermostat = registry.async_get_or_create(
+        "climate",
+        "ecobee",
+        "unit",
+        config_entry=ecobee,
+        device_id=device.id,
+        suggested_object_id="test",
+    )
+    aux = registry.async_get_or_create(
+        "switch",
+        "ecobee",
+        "unit_aux_heat_only",
+        config_entry=ecobee,
+        device_id=device.id,
+        suggested_object_id="original",
+    )
+    assert thermostat.entity_id == "climate.test" and aux.entity_id == "switch.original"
+    hass.states.async_set("climate.test", "cool", attrs)
+    hass.states.async_set("switch.original", "off")
+    await hass.async_block_till_done()
+
+
+async def test_clearing_entity_field(station):
+    hass, _calls = station
+    await bind_thermostat(hass)
+    en = make_entry()
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    form = await hass.config_entries.options.async_init(en.entry_id)
+    cfg = dict(en.data)
+    cfg.update(
+        local_feedback_entity="climate.feedback",
+        aux_heat_switch="switch.original",
+        outdoor_temp_sensor="sensor.outside",
+    )
+    args = {
+        k: v
+        for k, v in cfg.items()
+        if k
+        in (
+            "climate_entity",
+            "main_temp_sensor",
+            "name",
+            "local_feedback_entity",
+            "aux_heat_switch",
+            "outdoor_temp_sensor",
+        )
+    }
+    save = await hass.config_entries.options.async_configure(form["flow_id"], args)
+    assert save["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert en.options["local_feedback_entity"] == "climate.feedback"
+    form = await hass.config_entries.options.async_init(en.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"],
+        {
+            "climate_entity": "climate.test",
+            "main_temp_sensor": "sensor.main",
+            "name": "Test",
+        },
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    controller = hass.data["climado"][en.entry_id]
+    for key in ("local_feedback_entity", "aux_heat_switch", "outdoor_temp_sensor"):
+        assert en.options[key] is None and controller.opt(key) is None
+    assert controller._aux_entity == "switch.original"  # validated auto-discovery
+    assert not controller.feedback.snapshot()["configured_entity"]
+
+
+async def test_thermostat_change_rejected(station):
+    hass, calls = station
+    one, two = make_entry(), make_entry("climate.second", "Other")
+    hass.states.async_set(
+        "climate.second", "cool", dict(hass.states.get("climate.test").attributes)
+    )
+    for entry in (one, two):
+        await hass.config_entries.async_add(entry)
+        await hass.async_block_till_done()
+    form = await hass.config_entries.options.async_init(two.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"],
+        {
+            "climate_entity": "climate.test",
+            "main_temp_sensor": "sensor.main",
+            "name": "Other",
+        },
+    )
+    assert result["type"] == "form" and result["errors"]["climate_entity"] == "thermostat_fixed"
+    await hass.async_block_till_done()
+    assert one.state == two.state == config_entries.ConfigEntryState.LOADED
+    assert two.unique_id == "climate.second"
+    assert {c.opt("climate_entity") for c in hass.data["climado"].values()} == {
+        "climate.test",
+        "climate.second",
+    }
+    for key, value in [("test", 22), ("other", 24)]:
+        await hass.services.async_call(
+            "number",
+            "set_value",
+            {"entity_id": f"number.climado_{key}_home_comfort", "value": value},
+            blocking=True,
+        )
+    for c in list(hass.data["climado"].values()):
+        await c.async_refresh()
+    assert {a[2]["temperature"] for a in calls} == {22, 24}
+    assert {a[2]["entity_id"] for a in calls} == {"climate.test", "climate.second"}
+
+
+async def test_plan_across_entries(station):
+    hass, _calls = station
+    one, two = make_entry(), make_entry("climate.second", "Other")
+    hass.states.async_set(
+        "climate.second", "cool", dict(hass.states.get("climate.test").attributes)
+    )
+    for entry in (one, two):
+        await hass.config_entries.async_add(entry)
+        await hass.async_block_till_done()
+    assert not one.options and not two.options
+    plan = {"weekday": [[0, 24, "mid_peak"]], "weekend": [[0, 24, "mid_peak"]]}
+    with pytest.raises(ServiceValidationError, match="entry_id"):
+        await hass.services.async_call("climado", "set_rate_plan", {"plan": plan}, blocking=True)
+    assert not one.options and not two.options
+    data = {"plan": plan, "entry_id": two.entry_id}
+    c = hass.data["climado"][two.entry_id]
+    c.auto_fuel.phase = "stopping"
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call("climado", "set_rate_plan", data, blocking=True)
+    c.auto_fuel.phase = None
+    assert not one.options and not two.options
+    await hass.services.async_call("climado", "set_rate_plan", data, blocking=True)
+    await hass.async_block_till_done()
+    assert not one.options and two.options["rate_plan"] == plan
+
+
+async def test_structural_release(station):
+    hass, calls = station
+    en = make_entry(heating_enabled=True)
+    attrs = dict(hass.states.get("climate.test").attributes)
+    hass.states.async_set("climate.test", "heat", {**attrs, "temperature": 16})
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][en.entry_id]
+    assert calls[0][2]["temperature"] == 20
+    hass.states.async_set("climate.test", "heat", {**attrs, "temperature": 20})
+    await hass.async_block_till_done()
+    await c.async_refresh()
+    assert not c._released
+    form = await hass.config_entries.options.async_init(en.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"],
+        {
+            "climate_entity": "climate.test",
+            "main_temp_sensor": "sensor.main",
+            "name": "Test",
+            "outdoor_temp_sensor": "sensor.outside",
+            "heating_enabled": False,
+        },
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+    after = hass.data["climado"][en.entry_id]
+    assert after is not c and after._released and after.data["reason"] == "heating_not_enabled"
+    assert [call[2] for call in calls if call[1] == "resume_program"] == [
+        {"entity_id": "climate.test", "resume_all": False}
+    ]
+
+
+async def test_zone_ids(station):
+    hass, _calls = station
+    en = make_entry(name="Control Room")
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    states = [s.entity_id for s in hass.states.async_all() if "climado" in s.entity_id]
+    assert "switch.climado_control_room_climado_control" in states
+    assert "switch.climado_control_room_windows_open" in states
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("min_temp", None),
+        ("max_temp", "bad"),
+        ("target_temp_step", 0),
+        ("min_temp", ...),
+        ("max_temp", ...),
+        ("target_temp_step", ...),
+        ("min_temp", "nan"),
+        ("max_temp", "inf"),
+        ("target_temp_step", True),
+    ],
+)
+async def test_bad_limits_load_with_alert_and_recover(station, key, value):
+    hass, calls = station
+    en = make_entry()
+    attrs = dict(hass.states.get("climate.test").attributes)
+    broken = {**attrs, key: value, "temperature": 25}
+    if value is ...:
+        del broken[key]
+    hass.states.async_set("climate.test", "cool", broken)
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    assert en.state == config_entries.ConfigEntryState.LOADED
+    c = hass.data["climado"][en.entry_id]
+    assert not calls and c.data["command_error"] and c.data["target"] is None
+    hass.states.async_set("climate.test", "cool", {**attrs, "temperature": 25})
+    # A repaired limit alone must wake the live listener.
+    await hass.async_block_till_done()
+    assert calls[-1][2]["temperature"] == 23.5
+
+
+async def test_refresh_failure_cleans_up_and_retries(station, monkeypatch):
+    hass, calls = station
+    en = make_entry()
+    seen = []
+
+    async def fail_once(c):
+        seen.append(c)
+        raise RuntimeError("simulated first evaluation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.ClimadoCoordinator, "_evaluate", fail_once)
+        await hass.config_entries.async_add(en)
+        await hass.async_block_till_done()
+    c = seen[0]
+    assert en.state == config_entries.ConfigEntryState.SETUP_RETRY
+    assert not c._unsub and not c._boundary_unsub
+    assert en.entry_id not in hass.data.get("climado", {})
+    assert not calls
+    assert await hass.config_entries.async_reload(en.entry_id)
+    await hass.async_block_till_done()
+    fresh = hass.data["climado"][en.entry_id]
+    assert en.state == config_entries.ConfigEntryState.LOADED and fresh is not c
+    assert fresh._unsub and fresh._boundary_unsub and fresh.enabled
+    assert hass.states.get("switch.climado_test_climado_control").state == "on"
+    assert hass.states.get("number.climado_test_home_comfort").state == "23.5"
+    assert not calls
+
+
+async def test_mixed_prearrival_requires_explicit_entry(station):
+
+    hass, calls = station
+    one, two = make_entry(), make_entry("climate.second", "Other", heating_enabled=True)
+    hass.states.async_set(
+        "climate.second",
+        "heat",
+        {**hass.states.get("climate.test").attributes, "temperature": 20},
+    )
+    hass.states.async_set("person.test", "not_home")
+    for entry in (one, two):
+        await hass.config_entries.async_add(entry)
+        await hass.async_block_till_done()
+    assert not calls
+    with pytest.raises(ServiceValidationError, match="entry_id"):
+        await hass.services.async_call(
+            "climado",
+            "start_pre_arrival",
+            {"only_if_above": 20, "target": 22, "force": True},
+            blocking=True,
+        )
+    await hass.async_block_till_done()
+    assert not calls and not any(c._prearrival_active() for c in hass.data["climado"].values())
+    args = {"only_if_above": 20, "target": 22, "force": True}
+    with pytest.raises(ServiceValidationError, match="threshold"):
+        await hass.services.async_call(
+            "climado", "start_pre_arrival", {**args, "entry_id": two.entry_id}, blocking=True
+        )
+    assert not calls and not any(c._prearrival_active() for c in hass.data["climado"].values())
+    await hass.services.async_call(
+        "climado", "start_pre_arrival", {**args, "entry_id": one.entry_id}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert hass.data["climado"][one.entry_id]._prearrival_active()
+    assert not hass.data["climado"][two.entry_id]._prearrival_active()
+    assert calls == [
+        ("climate", "set_temperature", {"entity_id": "climate.test", "temperature": 22})
+    ]
+
+    with pytest.raises(ServiceValidationError, match="entry_id"):
+        await hass.services.async_call("climado", "clear_pre_arrival", {}, blocking=True)
+    assert hass.data["climado"][one.entry_id]._prearrival_active()
+    await hass.services.async_call(
+        "climado", "clear_pre_arrival", {"entry_id": one.entry_id}, blocking=True
+    )
+    assert not hass.data["climado"][one.entry_id]._prearrival_active()
+
+
+async def test_frontend_registration_retries(station, monkeypatch):
+    hass, _calls = station
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            hass.http,
+            "async_register_static_paths",
+            AsyncMock(side_effect=OSError("transient")),
+        )
+        with pytest.raises(OSError, match="transient"):
+            await module._register_frontend(hass)
+    actual = AsyncMock(wraps=hass.http.async_register_static_paths)
+    monkeypatch.setattr(hass.http, "async_register_static_paths", actual)
+    await asyncio.gather(*(module._register_frontend(hass) for _ in range(3)))
+    actual.assert_awaited_once()
+    assert hass.data["climado_frontend"] is True
+    assert len(hass.data[DATA_EXTRA_MODULE_URL].urls) == 1
+    assert any(r.canonical == "/climado_static" for r in hass.http.app.router.resources())
+
+
+async def test_frontend_url_failure_reuses_path(station, monkeypatch):
+    hass, _ = station
+    actual = AsyncMock(wraps=hass.http.async_register_static_paths)
+    monkeypatch.setattr(hass.http, "async_register_static_paths", actual)
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise RuntimeError("URL failure")
+
+        patch.setattr(module, "add_extra_js_url", fail)
+        with pytest.raises(RuntimeError):
+            await module._register_frontend(hass)
+    await module._register_frontend(hass)
+    actual.assert_awaited_once()
+    assert len(hass.data[DATA_EXTRA_MODULE_URL].urls) == 1
+
+
+async def test_onboarding_without_presence_is_accepted(station):
+    hass, _calls = station
+    # The fixture provides the in-memory HTTP and frontend objects.
+    hass.config.components.update({"frontend", "http"})
+    form = await hass.config_entries.flow.async_init("climado", context={"source": "user"})
+    assert form["type"] == "form"
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"],
+        {
+            "climate_entity": "climate.test",
+            "main_temp_sensor": "sensor.main",
+            "night_start": "00:00:00",
+            "night_end": "00:00:00",
+            "precool_depth": 0,
+            "onpeak_coast_offset": 0,
+        },
+    )
+    await hass.async_block_till_done()
+    assert result["type"] == "create_entry"
+    en = result["result"]
+    assert en.state == config_entries.ConfigEntryState.LOADED
+    c = hass.data["climado"][en.entry_id]
+    assert c.enabled and c.data["occupied"] and not c._absence_since
+    assert c.opt("presence_entities") == c.opt("occupancy_entities") == []
+
+
+async def test_real_button_and_time_entities(station):
+    """Positive control. Go through the actual HA service and entity layers."""
+    hass, _calls = station
+    en = make_entry()
+    hass.states.async_set("person.test", "not_home")
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][en.entry_id]
+
+    async def press(domain, action, entity_id, **fields):
+        await hass.services.async_call(
+            domain, action, {"entity_id": entity_id, **fields}, blocking=True
+        )
+        await hass.async_block_till_done()
+        await c.async_refresh()
+
+    await press("select", "select_option", "select.climado_test_mode", option="away")
+    assert c.data["mode"] == "away"
+    await press("button", "press", "button.climado_test_heading_home_pre_cool")
+    assert c.data["mode"] == "pre_arrival" and c.data["target"] == 23
+    await press("button", "press", "button.climado_test_resume_clear_overrides")
+    assert not c.data["prearrival_active"] and c.data["mode"] == "home"
+    # Keep the night window empty at the end, independent of test wall time.
+    await press("time", "set_value", "time.climado_test_night_start", time="21:15:00")
+    await press("time", "set_value", "time.climado_test_night_end", time="21:15:00")
+    assert c.tune("night_start") == c.tune("night_end") == "21:15:00"
+    assert await hass.config_entries.async_reload(en.entry_id)
+    await hass.async_block_till_done()
+    fresh = hass.data["climado"][en.entry_id]
+    assert fresh.tune("night_start") == fresh.tune("night_end") == "21:15:00"
+
+
+@pytest.mark.parametrize("problem", ["switch", "units"])
+async def test_onboarding_rejects_wrong_actuator_and_units(station, problem):
+    hass, calls = station
+    hass.config.components.update({"frontend", "http"})
+    data = {"climate_entity": "climate.test", "main_temp_sensor": "sensor.main"}
+    if problem == "switch":
+        hass.states.async_set("switch.desk_lamp", "off")
+        data["aux_heat_switch"] = "switch.desk_lamp"
+    else:
+        hass.config.units = US_CUSTOMARY_SYSTEM
+    form = await hass.config_entries.flow.async_init("climado", context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], data)
+    assert result["type"] == "form" and result["errors"]
+    assert not hass.config_entries.async_entries("climado") and not calls
+
+
+@pytest.mark.parametrize("value", [True, False, 7.25, 7.75, "7.5", float("inf"), float("nan")])
+def test_strict_rate_hours(value):
+    with pytest.raises(ValueError):
+        module.normalize_schedule([[0, value, "mid_peak"], [value, 24, "off_peak"]])
+
+
+async def test_real_registry_service_targets_linked_ecobee_and_confirms_both_reports(station):
+    hass, calls = station
+    await bind_thermostat(hass)
+    attrs = dict(hass.states.get("climate.test").attributes)
+    hass.states.async_set("climate.test", "off", attrs)
+    entry = make_entry()
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][entry.entry_id]
+    assert entry.data["thermostat_registry_id"] == er.async_get(hass).async_get("climate.test").id
+    assert c._aux_entity == "switch.original"
+
+    async def turn_on(call):
+        calls.append((call.domain, call.service, dict(call.data)))
+
+    hass.services.async_register("switch", "turn_on", turn_on)
+    await hass.services.async_call(
+        "climado",
+        "set_system_mode",
+        {"entry_id": entry.entry_id, "hvac_mode": "heat", "heat_source": "gas"},
+        blocking=True,
+    )
+    assert calls == [("switch", "turn_on", {"entity_id": "switch.original"})]
+    hass.states.async_set("climate.test", "heat", attrs)
+    await c.async_refresh()
+    assert c.system.pending
+    hass.states.async_set("switch.original", "on")
+    await c.async_refresh()
+    assert not c.system.pending and not c.system.error
+    assert c.data["system_control"]["request"]["status"] == "confirmed"
+    assert c.data["selected_source"] == "gas"
+    assert len(calls) == 1
+
+
+async def test_real_registry_blocks_reused_thermostat_after_initial_registration(station):
+    hass, calls = station
+    await bind_thermostat(hass)
+    entry = make_entry()
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][entry.entry_id]
+    registry = er.async_get(hass)
+    original = registry.async_get("climate.test")
+    assert original.id == entry.data["thermostat_registry_id"]
+    attrs = dict(hass.states.get("climate.test").attributes)
+    registry.async_update_entity("climate.test", new_entity_id="climate.renamed")
+    await hass.async_block_till_done()
+    hass.states.async_remove("climate.test")
+    other = registry.async_get_or_create("climate", "ecobee", "other", suggested_object_id="test")
+    assert other.entity_id == "climate.test"
+    hass.states.async_set("climate.test", "cool", {**attrs, "temperature": 18})
+    await c.async_refresh()
+    assert c.data["reason"] == "thermostat_changed"
+    with pytest.raises(ServiceValidationError):
+        await c.async_set_system_mode("off")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state == config_entries.ConfigEntryState.SETUP_ERROR
+    assert not calls and entry.entry_id not in hass.data["climado"]
+
+
+async def test_single_zone_legacy_services_and_optimistic_rate_conflict(station):
+    hass, _calls = station
+    entry = make_entry()
+    hass.states.async_set("person.test", "not_home")
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][entry.entry_id]
+
+    async def call(action, **args):
+        await hass.services.async_call("climado", action, args, blocking=True)
+        await hass.async_block_till_done()
+
+    await call("start_pre_arrival", force=True, target=22)
+    assert c._prearrival_active()
+    await call("clear_pre_arrival")
+    assert not c._prearrival_active()
+    confirmed = module.plan_to_dict(c._plan())
+    plan = {"weekday": [[0, 24, "off_peak"]], "weekend": [[0, 24, "mid_peak"]]}
+    await call("set_rate_plan", plan=plan, expected_plan=confirmed)
+    assert entry.options["rate_plan"] == plan
+    with pytest.raises(ServiceValidationError, match="Schedule changed"):
+        await call("set_rate_plan", plan=confirmed, expected_plan=confirmed)
+    assert entry.options["rate_plan"] == plan
+    for bad in ({}, {"weekday": None}, {"weekday": [[0, 2.5, "off_peak"]]}):
+        with pytest.raises(ServiceValidationError):
+            await call("set_rate_plan", plan=bad)
+    await c.async_set_electricity_plan("TOU")
+    with pytest.raises(ServiceValidationError, match="ULO"):
+        await call("set_rate_plan", plan=confirmed)
+    assert entry.options["rate_plan"] == plan
+    with pytest.raises(ServiceValidationError):
+        await call("clear_pre_arrival", entry_id="unloaded")
+
+
+async def test_unload_detaches_services_and_timers_after_final_storage_fault(
+    station, monkeypatch, caplog
+):
+    hass, calls = station
+    entry = make_entry()
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][entry.entry_id]
+    monkeypatch.setattr(c.system, "async_save", AsyncMock(side_effect=OSError("storage fault")))
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "could not save final state" in caplog.text
+    assert not hass.services.has_service("climado", "set_system_mode")
+    assert not c._unsub and not c._boundary_unsub and c.closed
+    assert not calls
+
+
+async def test_card_fixture_from_real_ha(station, tmp_path):
+    """Export synthetic HA states to pytest's temp dir for the optional browser run."""
+    import json
+
+    hass, calls = station
+    await bind_thermostat(hass)
+    en = make_entry(name="Control Room", heating_enabled=True)
+    attrs = dict(hass.states.get("climate.test").attributes)
+    hass.states.async_set("climate.test", "heat", {**attrs, "temperature": 20})
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    entities, states, roles = {}, {}, {}
+    for state in hass.states.async_all():
+        item = registry.async_get(state.entity_id)
+        if not item or item.config_entry_id != en.entry_id:
+            continue
+        role = state.attributes["climado_key"]
+        assert role not in roles
+        entity = state.entity_id
+        roles[role] = entity
+        states[entity] = {"state": state.state, "attributes": dict(state.attributes)}
+        entities[entity] = {
+            "device_id": item.device_id,
+            "config_entry_id": item.config_entry_id,
+            "platform": item.platform,
+        }
+    assert len(states) == 44 and len({d["device_id"] for d in entities.values()}) == 1
+    assert states[roles["effective_mode"]]["attributes"]["applied_setpoint"] == 20
+    assert not calls
+    (tmp_path / "ha-card-fixture.json").write_text(
+        json.dumps(
+            {"states": states, "entities": entities, "roles": roles}, default=str, allow_nan=False
+        )
+    )
+
+
+async def test_real_ha_switches_control_only_their_intended_roles(station):
+    hass, calls = station
+    await bind_thermostat(hass)
+    en = make_entry(name="Control Room")
+    attrs = dict(hass.states.get("climate.test").attributes)
+
+    async def echo(call):
+        calls.append((call.domain, call.service, dict(call.data)))
+        old = hass.states.get("climate.test")
+        if call.service == "set_hvac_mode":
+            hass.states.async_set("climate.test", call.data["hvac_mode"], dict(old.attributes))
+        elif call.service == "set_temperature":
+            hass.states.async_set(
+                "climate.test", old.state, {**attrs, "temperature": call.data["temperature"]}
+            )
+
+    for service in ("set_hvac_mode", "set_temperature"):
+        hass.services.async_register("climate", service, echo)
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][en.entry_id]
+
+    async def toggle(key, enabled):
+        entity = "switch.climado_control_room_" + key
+        await hass.services.async_call(
+            "switch", "turn_on" if enabled else "turn_off", {"entity_id": entity}, blocking=True
+        )
+        await hass.async_block_till_done()
+        await c.async_refresh()
+        assert hass.states.get(entity).state == ("on" if enabled else "off")
+
+    await toggle("climado_control", False)
+    assert not c.enabled and not c.windows.active and not calls
+    await toggle("climado_control", True)
+    assert c.enabled and not c.windows.active and not calls
+    await toggle("climado_sleep_heating_target", True)
+    assert c.tune("heat_sleep_enabled") is True and not calls
+    await toggle("climado_sleep_heating_target", False)
+    assert not c.tune("heat_sleep_enabled") and not calls
+    await toggle("windows_open", True)
+    assert c.enabled and c.windows.active and c._hvac_mode() == "off"
+    await toggle("windows_open", False)
+    assert c.enabled and not c.windows.busy and c._hvac_mode() == "cool"
+    assert [a[2]["hvac_mode"] for a in calls] == ["off", "cool"]
+    await toggle("vacation", True)
+    assert c.vacation and c.data["mode"] == "vacation"
+    await toggle("vacation", False)
+    assert not c.vacation and c.data["mode"] == "home"
+    assert [a[1] for a in calls] == [
+        "set_hvac_mode",
+        "set_hvac_mode",
+        "set_temperature",
+        "set_temperature",
+    ]
+    assert all(a[2]["entity_id"] == "climate.test" for a in calls)
+
+
+async def test_failed_second_entry_setup_does_not_publish_as_service_target(station, monkeypatch):
+    hass, calls = station
+    first = make_entry()
+    await hass.config_entries.async_add(first)
+    await hass.async_block_till_done()
+    second = make_entry("climate.second", "New")
+    hass.states.async_set(
+        "climate.second", "cool", dict(hass.states.get("climate.test").attributes)
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    original = module.ClimadoCoordinator._evaluate
+
+    async def interrupt(c):
+        if c.entry == second:
+            started.set()
+            await release.wait()
+            raise RuntimeError("first refresh failed")
+        return await original(c)
+
+    monkeypatch.setattr(module.ClimadoCoordinator, "_evaluate", interrupt)
+    adding = asyncio.create_task(hass.config_entries.async_add(second))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        with pytest.raises(ServiceValidationError):
+            await asyncio.wait_for(
+                hass.services.async_call(
+                    "climado",
+                    "set_system_mode",
+                    {"entry_id": second.entry_id, "hvac_mode": "off"},
+                    blocking=True,
+                ),
+                2,
+            )
+    finally:
+        release.set()
+        await adding
+        await hass.async_block_till_done()
+    assert not calls and second.entry_id not in hass.data["climado"]
+    assert hass.services.has_service("climado", "set_system_mode")
+    assert first.entry_id in hass.data["climado"]
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call("climado", "clear_pre_arrival", {}, blocking=True)

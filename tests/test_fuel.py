@@ -21,7 +21,7 @@ def test_only_reported_equipment_proves_running_source(equipment, action, expect
 
 async def test_real_aux_switch_change_invalidates_pending_heat_command(engine):
     e = engine
-    e.c._aux_entity = "switch.aux"
+    e.c._aux_entity = e.bind_aux("aux")
     e.entry.options["heating_enabled"] = True
     e.hass.states.async_set("switch.aux", "off")
     old = e.hass.states.get("climate.test")
@@ -45,7 +45,7 @@ async def test_real_aux_switch_change_invalidates_pending_heat_command(engine):
 
 async def test_aux_and_outdoor_are_watched(engine, monkeypatch):
     e = engine
-    e.c._aux_entity = "switch.aux"
+    e.c._aux_entity = e.bind_aux("aux")
     e.entry.options.update(outdoor_temp_sensor="sensor.outdoor", heat_cost={"gas_usage_sensor": "sensor.gas_bill"})
     watcher = Mock(return_value=Mock())
     monkeypatch.setattr("custom_components.climado.coordinator.async_track_state_change_event", watcher)
@@ -55,8 +55,8 @@ async def test_aux_and_outdoor_are_watched(engine, monkeypatch):
 
 
 async def test_discovery_filters_switch_platform_and_disabled_entries(engine, monkeypatch):
-    registry = SimpleNamespace(async_get=lambda _: SimpleNamespace(device_id="ecobee-device"))
-    entries = [SimpleNamespace(domain="switch", platform=platform, unique_id=uid, entity_id=entity, disabled_by=disabled)
+    registry = SimpleNamespace(async_get=lambda _: SimpleNamespace(device_id="ecobee-device", platform="ecobee", unique_id="test", config_entry_id="test", disabled_by=None))
+    entries = [SimpleNamespace(domain="switch", config_entry_id="test", platform=platform, unique_id=uid, entity_id=entity, disabled_by=disabled)
                for platform, uid, entity, disabled in (("ecobee", "test_aux_heat_only", "switch.aux", None),
                                                        ("other", "other_aux_heat_only", "switch.other", None),
                                                        ("ecobee", "disabled_aux_heat_only", "switch.disabled", "user"))]
