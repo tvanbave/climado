@@ -575,12 +575,141 @@ async function render(page, zone, scheme) {
       console.log('Verified 44 HA entities, renamed controls, target edit and rejected switch action.');
     }
     if (process.argv[2]) await verifyJourneys(page,JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
+    if (process.argv[3]) await verifyElectric(page, JSON.parse(fs.readFileSync(process.argv[3], "utf8")));
     assert.deepEqual(external,[]);
     console.log('Verified offline cold load and TOU to ULO edit with the weekend preserved.');
     assert.deepEqual(errors,[]);
     console.log('Targets, source draft, explicit Heat request, observed state and Windows guards passed; no page errors.');
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+async function verifyElectric(page, frames) {
+  const roles = frames.preview.roles;
+  const body = () => page.locator("ha-card").innerText();
+  const control = page.getByRole("switch", {name:"Electric schedule"});
+  const inputs = page.locator(".electric-targets select");
+  const calls = () => page.evaluate(() => window.calls);
+  await page.evaluate(() => {
+    window.card = document.createElement("climado-card");
+    window.calls = [];
+    document.body.replaceChildren(card);
+    const core = document.createElement("style");
+    core.textContent = "ha-card{border-radius:16px;border:1px solid var(--divider-color)}";
+    card.shadowRoot?.append(core);
+    window.loadFrame = async ({states, entities, roles}) => {
+      const device = entities[roles.effective_mode].device_id;
+      if (!card.hass) card.setConfig({entity: roles.effective_mode});
+      card.hass = {
+        states, entities, config:{time_zone:"America/Toronto"}, devices:{[device]:{name:"Climado Garage"}},
+        callService: async (...args) => {
+          window.calls.push(args);
+          if (window.decline) throw new Error("Rejected by test HA");
+        },
+      };
+      await card.updateComplete;
+    };
+  });
+  async function publish(name) {
+    await page.clock.setFixedTime(new Date(frames[name].at));
+    await page.evaluate(frame => window.loadFrame(frame), frames[name]);
+  }
+  async function inspect(name, full = false) {
+    for (const dark of [false, true]) {
+      await page.evaluate(dark => {
+        document.body.style.cssText = dark
+          ? "color-scheme:dark;background:#121212;--primary-text-color:#f3f5f6;--secondary-text-color:#b7c3c9;--card-background-color:#202223;--divider-color:#42484c"
+          : "color-scheme:light;background:#f0f2f3;--primary-text-color:#202529;--secondary-text-color:#536067;--card-background-color:white;--divider-color:#dbe1e4";
+      }, dark);
+      for (const width of (full ? [280, 320, 390, 768, 1100] : [320, 390])) {
+        await page.setViewportSize({width, height:940});
+        const issues = await page.locator("ha-card").evaluate(el => {
+          const problems = [];
+          for (const item of [el, ...el.querySelectorAll(".head,.measures,.electric-plan,.electric-line,.electric-setting,select,button,summary")]) {
+            const rect = item.getBoundingClientRect();
+            if (!rect.width) continue;
+            if (rect.left < 0 || rect.right > innerWidth + 1 || item.scrollWidth > item.clientWidth + 1 ||
+                (item.matches("select,button,summary") && (rect.height < 44 || rect.width < 44))) {
+              problems.push([item.tagName, item.className, rect.width, rect.height]);
+            }
+          }
+          const labels = [...el.querySelectorAll(".electric-track small")].map(n => n.getBoundingClientRect());
+          if (labels.some((r, i) => i && labels[i-1].right > r.left)) problems.push("timeline overlap");
+          return problems;
+        });
+        assert.deepEqual(issues, [], name + " layout " + width + " " + JSON.stringify(issues));
+        if (width === 390 || full) await page.locator("ha-card").screenshot({
+          path:path.join(os.tmpdir(), "garage-" + name + (dark ? "-dark-" : "-light-") + width + ".png"),
+        });
+      }
+    }
+  }
+  await publish("preview");
+  assert.match(await body(), /Garage\s+Electric heat/);
+  assert.match(await body(), /Off · Ecobee in control/);
+  assert.doesNotMatch(await body(), /Heading Home|furnace|cooling|fuel|Windows|Vacation|Apply plan/i);
+  assert.equal(await page.locator(".target").innerText(), "9°");
+  assert.equal(await page.locator(".electric-now b").innerText(), "7°");
+  assert.equal(await control.getAttribute("aria-checked"), "false");
+  assert.equal(await page.locator(".electric-track span").count(), 5);
+  await inspect("preview", true);
+  assert.deepEqual(await calls(), []);
+  await page.locator("summary").click();
+  await inspect("settings", true);
+  assert.deepEqual(await inputs.evaluateAll(els => els.map(el => el.value)), ["9", "7", "8"]);
+  await page.evaluate(() => {window.decline = true;});
+  await page.getByLabel("Other hours heating target").selectOption("8.5");
+  await page.getByText("Rejected by test HA").waitFor();
+  assert.equal(await page.getByLabel("Other hours heating target").inputValue(), "8");
+  await control.click();
+  assert.equal(await control.getAttribute("aria-checked"), "false");
+  await page.evaluate(() => {window.decline = false;});
+  await control.click();
+  await publish("waiting");
+  assert.equal(await control.getAttribute("aria-checked"), "true");
+  assert.match(await body(), /Waiting for Ecobee/);
+  assert.equal(await page.locator(".target").innerText(), "9°");
+  assert.equal(await page.locator(".electric-targets select:disabled").count(), 3);
+  await page.locator("summary").click();
+  await inspect("waiting");
+  await publish("peak");
+  assert.match(await body(), /On · Following targets/);
+  assert.equal(await page.locator(".target").innerText(), "7°");
+  assert.match(await body(), /37\.7¢\/kWh/);
+  await inspect("peak", true);
+  await publish("heating");
+  assert.match(await body(), /Ecobee reports heating during peak/);
+  await inspect("heating");
+  await publish("stale");
+  assert.match(await body(), /stale/);
+  assert.equal(await page.locator(".rval").innerText(), "—");
+  assert.equal(await page.locator(".target").innerText(), "—");
+  assert.equal(await page.locator(".activity").count(), 0);
+  assert(await control.isEnabled());
+  await inspect("stale");
+  await publish("evening");
+  assert.equal(await page.locator(".target").innerText(), "8°");
+  assert.match(await body(), /9° at 11:00/);
+  await publish("night");
+  assert.match(await body(), /Ultra-low/);
+  assert.equal(await page.locator(".target").innerText(), "9°");
+  await inspect("night");
+  await publish("holiday");
+  assert.match(await body(), /Weekend \/ holiday/);
+  assert.equal(await page.locator(".electric-track span").count(), 3);
+  assert.equal(await page.locator(".target").innerText(), "8°");
+  await inspect("holiday");
+  await publish("manual");
+  assert.match(await body(), /hold or preset takes priority/);
+  assert.equal(await page.locator(".target").innerText(), "12°");
+  await control.click();
+  assert.deepEqual(await calls(), [
+    ["number", "set_value", {entity_id:roles.electric_day, value:8.5}],
+    ["switch", "turn_on", {entity_id:roles.enabled}],
+    ["switch", "turn_on", {entity_id:roles.enabled}],
+    ["switch", "turn_off", {entity_id:roles.enabled}],
+  ]);
+  console.log("Verified 9 garage entities, schedule control, target edits, peak warnings, stale feedback, native holds and holiday profiles.");
+}
 
 // Reuse a real HA entity registry and report changes only when a fixture
 // explicitly acknowledges a command. No test dispatches equipment commands.

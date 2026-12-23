@@ -45,6 +45,7 @@ from .const import (
     CONF_VACATION_TEMP,
     CONF_WINDOW_CONTACTS,
     CONF_WORKDAY_SENSOR,
+    CONF_ZONE_TYPE,
     DEFAULT_AWAY_DELAY,
     DEFAULT_AWAY_TEMP,
     DEFAULT_COMFORT_HOME,
@@ -59,9 +60,12 @@ from .const import (
     DEFAULT_PRECOOL_LEAD,
     DEFAULT_VACATION_TEMP,
     DOMAIN,
+    ELECTRIC_DEFAULTS,
+    ELECTRIC_HEAT,
     STRUCTURAL_KEYS,
 )
 from .cost_config import cost_schema
+from .electric_plan import compatible
 from .fuel import valid_aux_entity
 from .temperature import celsius_supported
 
@@ -186,30 +190,83 @@ def _structural_schema(current: dict) -> vol.Schema:
     )
 
 
+def _electric_schema(values, *, setup):
+    fields = {
+        vol.Required(CONF_NAME, default=values.get(CONF_NAME, "Garage")): selector.TextSelector(),
+        vol.Required(
+            CONF_WORKDAY_SENSOR, default=values.get(CONF_WORKDAY_SENSOR, vol.UNDEFINED)
+        ): selector.EntitySelector(selector.EntitySelectorConfig(
+            filter={"integration": "workday", "domain": "binary_sensor"},
+        )),
+    }
+    if setup:
+        fields[vol.Required(
+            CONF_CLIMATE_ENTITY, default=values.get(CONF_CLIMATE_ENTITY, vol.UNDEFINED)
+        )] = selector.EntitySelector(selector.EntitySelectorConfig(
+            filter={"integration": "ecobee", "domain": "climate"},
+        ))
+    return vol.Schema(fields)
+
+
+def _electric_errors(hass, values):
+    errors = {}
+    registry = er.async_get(hass)
+    if not values[CONF_NAME].strip():
+        errors[CONF_NAME] = "missing_name"
+    workday = registry.async_get(values[CONF_WORKDAY_SENSOR])
+    if (not workday or workday.domain != "binary_sensor"
+            or workday.platform != "workday" or workday.disabled_by):
+        errors[CONF_WORKDAY_SENSOR] = "invalid_workday"
+    if entity_id := values.get(CONF_CLIMATE_ENTITY):
+        device = registry.async_get(entity_id)
+        if not celsius_supported(hass, entity_id):
+            errors[CONF_CLIMATE_ENTITY] = "unsupported_unit"
+        elif (not device or device.domain != "climate" or device.platform != "ecobee" or device.disabled_by
+              or not compatible(hass.states.get(entity_id), ELECTRIC_DEFAULTS,
+                                system_unit=hass.config.units.temperature_unit)):
+            errors[CONF_CLIMATE_ENTITY] = "invalid_electric"
+    return errors
+
+
 class ClimadoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Initial setup flow."""
 
     VERSION = 1
 
     async def async_step_user(self, user_input: dict | None = None):
+        return self.async_show_menu(step_id="user", menu_options=["comfort", "electric"])
+
+    async def async_step_electric(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            errors = _electric_errors(self.hass, user_input)
+            if not errors:
+                return await self._create_zone({**user_input, CONF_ZONE_TYPE: ELECTRIC_HEAT})
+        return self.async_show_form(
+            step_id="electric", data_schema=_electric_schema(user_input or {}, setup=True),
+            errors=errors,
+        )
+
+    async def async_step_comfort(self, user_input=None):
         if user_input is not None:
             if errors := _selection_errors(self.hass, user_input):
-                return self.async_show_form(step_id="user", data_schema=_build_schema(user_input), errors=errors)
-            entity = user_input[CONF_CLIMATE_ENTITY]
-            await self.async_set_unique_id(entity)
-            self._abort_if_unique_id_configured()
-            registered = er.async_get(self.hass).async_get(entity)
-            for other in self._async_current_entries():
-                effective = {**other.data, **other.options}
-                if (effective.get(CONF_CLIMATE_ENTITY) == entity or
-                        registered and other.data.get("thermostat_registry_id") == registered.id):
-                    return self.async_abort(reason="already_configured")
-            if registered:
-                user_input = {**user_input, "thermostat_registry_id": registered.id}
-            return self.async_create_entry(
-                title=user_input.get(CONF_NAME, DEFAULT_NAME), data=user_input
-            )
-        return self.async_show_form(step_id="user", data_schema=_build_schema({}))
+                return self.async_show_form(step_id="comfort", data_schema=_build_schema(user_input), errors=errors)
+            return await self._create_zone(user_input)
+        return self.async_show_form(step_id="comfort", data_schema=_build_schema({}))
+
+    async def _create_zone(self, values):
+        entity = values[CONF_CLIMATE_ENTITY]
+        await self.async_set_unique_id(entity)
+        self._abort_if_unique_id_configured()
+        registered = er.async_get(self.hass).async_get(entity)
+        for other in self._async_current_entries():
+            effective = {**other.data, **other.options}
+            if (effective.get(CONF_CLIMATE_ENTITY) == entity or
+                    registered and other.data.get("thermostat_registry_id") == registered.id):
+                return self.async_abort(reason="already_configured")
+        if registered:
+            values = {**values, "thermostat_registry_id": registered.id}
+        return self.async_create_entry(title=values.get(CONF_NAME, DEFAULT_NAME), data=values)
 
     @staticmethod
     @callback
@@ -232,6 +289,8 @@ class ClimadoOptionsFlow(config_entries.OptionsFlow):
         return {**kept, **(self._pending_options or {})}
 
     async def async_step_init(self, user_input: dict | None = None):
+        if getattr(self._entry, "data", {}).get(CONF_ZONE_TYPE) == ELECTRIC_HEAT:
+            return await self.async_step_electric(user_input)
         if user_input is not None:
             current = {**getattr(self._entry, "data", {}), **self._entry.options}
             fixed = current.get(CONF_CLIMATE_ENTITY)
@@ -251,6 +310,18 @@ class ClimadoOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=self._updated_options())
         current = {**self._entry.data, **self._entry.options}
         return self.async_show_form(step_id="init", data_schema=_structural_schema(current))
+
+    async def async_step_electric(self, user_input=None):
+        current = {**self._entry.data, **self._entry.options}
+        errors = {}
+        if user_input is not None:
+            errors = _electric_errors(self.hass, user_input)
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
+        return self.async_show_form(
+            step_id="electric", data_schema=_electric_schema(user_input or current, setup=False),
+            errors=errors,
+        )
 
     async def async_step_heat_cost(self, user_input=None):
         current = self._updated_options().get(CONF_HEAT_COST, {})

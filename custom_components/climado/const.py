@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "climado"
-VERSION = "0.4.0b14"
+VERSION = "0.4.0b15"
 
 PLATFORMS = [
     Platform.SELECT,
@@ -17,6 +17,13 @@ PLATFORMS = [
 
 # ---- Config / options keys ----
 CONF_NAME = "name"
+CONF_ZONE_TYPE = "zone_type"
+ELECTRIC_HEAT = "electric_heat"
+ELECTRIC_PLATFORMS = [Platform.SENSOR, Platform.NUMBER, Platform.SWITCH]
+ELECTRIC_PEAK = "electric_peak"
+ELECTRIC_DAY = "electric_day"
+ELECTRIC_OVERNIGHT = "electric_overnight"
+ELECTRIC_DEFAULTS = {ELECTRIC_PEAK: 7.0, ELECTRIC_DAY: 8.0, ELECTRIC_OVERNIGHT: 9.0}
 CONF_CLIMATE_ENTITY = "climate_entity"
 CONF_LOCAL_FEEDBACK_ENTITY = "local_feedback_entity"
 CONF_MAIN_TEMP_SENSOR = "main_temp_sensor"

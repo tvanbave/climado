@@ -4,10 +4,13 @@ Presence‑aware, rate‑aware climate control for Home Assistant — an Alarmo�
 custom integration that mimics how Nest/ecobee handle Home/Away and temperature
 setting, with everything configurable from the UI (no YAML).
 
-> **v0.4.0b14 prerelease.** One thermostat per zone. Heating targets and
+> **v0.4.0b15 prerelease.** One thermostat per zone. Heating targets and
 > provisional automatic fuel selection are separate opt-ins. Read the
-> [upgrade and recovery guide](docs/releases/0.4.0b14.md) before installation.
+> [upgrade and recovery guide](docs/releases/0.4.0b15.md) before installation.
 > Enabled controls can act on the first evaluation after a restart.
+
+The optional [electric heater zone](#electric-heater-zone-ontario-ulo)
+starts with scheduling off. Existing zones retain their home comfort settings.
 
 ## What it does
 - **Home/Away/Sleep/Vacation** state machine driven by your chosen presence and
@@ -34,24 +37,79 @@ setting, with everything configurable from the UI (no YAML).
   **Auxiliary heat only** switch from the same device and Ecobee account.
 - Numeric setpoints require valid minimum, maximum and temperature-step
   attributes. Climado waits for the thermostat to report missing limits.
-- **ecobee Hold Duration set to "Until you change it"** so HA holds persist.
-- The ecobee **Sleep comfort setting** assigned to your bedroom sensor (verify:
+- For home comfort, set **ecobee Hold Duration** to **Until you change it**
+  so HA holds persist.
+- For home comfort, assign the ecobee **Sleep comfort setting** to your bedroom sensor (verify:
   during Sleep, the thermostat's displayed temperature should track the bedroom
   reading — if it shows the main‑floor value, remove + re‑add the sensor in the
   ecobee app's Sleep comfort).
-- A `binary_sensor` workday sensor (optional) for weekend/holiday rate handling.
+- The Workday binary sensor is optional for home comfort and required for the electric heater profile.
 
 ## Install (HACS custom repository)
 1. HACS → ⋮ → **Custom repositories** → add this repo, category **Integration**.
 2. Install **Climado**, then restart Home Assistant.
-3. **Settings → Devices & Services → Add Integration → Climado**, and pick your
-   thermostat + sensors.
+3. Select **Settings → Devices & Services → Add Integration → Climado**,
+   choose your zone type and pick its thermostat and sensors.
 
 For manual installation, put the full `custom_components/climado/` folder in
 the HA configuration directory, preserving its frontend and translations.
 Restart Home Assistant once. Avoid nesting two `custom_components` folders.
 
 ## Configuration
+
+### Electric heater zone (Ontario ULO)
+
+Choose **Electric heater · Ontario ULO** for a separate heat-only Ecobee,
+such as a garage. Select its own climate entity and a Workday binary sensor
+configured for Monday through Friday with the
+[Ontario electricity holidays](https://www.oeb.ca/consumer-information-and-protection/electricity-rates/holiday-schedule-time-use-and-ultra-low)
+excluded. Check the Home Assistant time zone. The zone uses the fixed
+[Ontario ULO hours](https://www.oeb.ca/consumer-information-and-protection/electricity-rates)
+independently of the house schedule.
+
+| Period in HA local time | Default heating target |
+| --- | ---: |
+| Every night, 11 pm to 7 am | 9 °C |
+| Workdays, 4 pm to 9 pm | 7 °C |
+| All other hours, including weekends and holidays from 7 am to 11 pm | 8 °C |
+
+Add a Climado card and select the garage **Effective mode** sensor. This
+example assumes the default device and entity names.
+
+```yaml
+type: custom:climado-card
+entity: sensor.climado_garage_effective_mode
+```
+
+**Electric schedule** starts off. Compare the reported Ecobee target with the
+plan preview before enabling it. Edit **Heating targets** on the card or the
+three number entities. On-peak must be at or below daytime, which must be at
+or below overnight. The device's limits and step also apply. The card shows
+reported activity and flags heating during peak. A target can still call for
+heat, and the room can fall below the target. There is no afternoon preheat.
+
+- The electric profile issues temperature holds only in Heat mode. It leaves
+  the HVAC mode, fan, fuel, vacation and native program settings alone.
+  Holds set elsewhere and nonstandard presets take priority. Ecobee can
+  report a same-temperature hold or a matching Home/Sleep preset identically
+  to an existing setting, so these changes can be indistinguishable.
+- The switch and targets persist across restarts. Turning the switch off
+  requests a return to the native program only for a matching, confirmed
+  Climado hold. Check that Ecobee has resumed before removing the zone.
+  [Ecobee hold duration](https://www.home-assistant.io/integrations/ecobee/)
+  applies. During a cloud or HA outage the last target may remain in effect
+  until a hold expires, the user changes it or communication returns.
+- Missing or ten-minute-old thermostat data blocks commands. Missing weekday
+  data leaves the 4–9 pm target undecided on weekdays. Other periods still
+  use the shared targets. An uncertain request, an interrupted confirmation
+  or a quick unexpected cancellation pauses the schedule for inspection.
+- The nine entities are the schedule switch, three targets and five sensors
+  for mode, scheduled target, equipment activity, tier and energy price.
+  The house comfort services below reject electric zones. Check any existing
+  service calls for an explicit `entry_id` before adding a second zone.
+
+### Home comfort zone
+
 **Initial setup** (Add Integration) collects the thermostat, temp sensors,
 presence (`device_tracker`/`person`), occupancy/motion (`binary_sensor`), workday
 sensor, plus starting values for all setpoints/timeouts/rate knobs.
@@ -516,7 +574,9 @@ because pytest clears its base directory before running.
 ```sh
 tmp_dir=$(mktemp -d)
 python -m pytest -q tests/test_lifecycle.py -k test_card_fixture_from_real_ha --basetemp "$tmp_dir/run"
-node tests/card.browser.cjs "$(find "$tmp_dir/run" -name ha-card-fixture.json -type f -print -quit)"
+node tests/card.browser.cjs \
+  "$(find "$tmp_dir/run" -name ha-card-fixture.json -type f -print -quit)" \
+  "$(find "$tmp_dir/run" -name electric-card-fixture.json -type f -print -quit)"
 ```
 
 Set `PLAYWRIGHT_MODULE` when Playwright is installed outside the checkout.

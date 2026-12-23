@@ -11,13 +11,17 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_HEAT_SLEEP_ENABLED, DOMAIN
 from .coordinator import ClimadoCoordinator
+from .electric import ElectricHeatCoordinator
 from .entity import device_info
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: ClimadoCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    if isinstance(coordinator, ElectricHeatCoordinator):
+        async_add_entities([ElectricScheduleSwitch(coordinator, entry)])
+        return
     async_add_entities(
         [
             ClimadoEnableSwitch(coordinator, entry),
@@ -26,6 +30,30 @@ async def async_setup_entry(
             ClimadoSleepHeatingSwitch(coordinator, entry),
         ]
     )
+
+
+class ElectricScheduleSwitch(CoordinatorEntity, SwitchEntity):
+    """Starts disabled. This switch never turns the heater itself on or off."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Electric schedule"
+    _attr_icon = "mdi:calendar-clock"
+    _attr_extra_state_attributes = {"climado_key": "enabled"}
+
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_enabled"
+        self._attr_device_info = device_info(entry)
+
+    @property
+    def is_on(self):
+        return self.coordinator.enabled
+
+    async def async_turn_on(self, **kwargs):
+        await self.coordinator.async_set_enabled(True)
+
+    async def async_turn_off(self, **kwargs):
+        await self.coordinator.async_set_enabled(False)
 
 
 class _BaseSwitch(CoordinatorEntity, SwitchEntity, RestoreEntity):

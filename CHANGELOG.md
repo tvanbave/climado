@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0b15 - Electric heater scheduling
+
+- Add a separate, initially disabled Ontario ULO profile for heat-only
+  Ecobee thermostats. Set overnight, daytime and on-peak targets independently
+  of home comfort and fuel controls.
+- Show the reported room temperature, Ecobee target, planned target, rate,
+  next change and peak heating activity on the electric zone card.
+- Verify setpoint holds against fresh reports, respect external holds and
+  pause for inspection after uncertain delivery. See the
+  [upgrade and recovery guide](docs/releases/0.4.0b15.md).
+
 ## 0.4.0b14 - Dashboard and Heading Home
 
 - Put current and target temperatures side by side, move comfort modes up,

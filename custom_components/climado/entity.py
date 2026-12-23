@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity import DeviceInfo
 
-from .const import CONF_NAME, DEFAULT_NAME, DOMAIN
+from .const import CONF_NAME, CONF_ZONE_TYPE, DEFAULT_NAME, DOMAIN, ELECTRIC_HEAT
 
 
 def device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -14,5 +14,6 @@ def device_info(entry: ConfigEntry) -> DeviceInfo:
         identifiers={(DOMAIN, entry.entry_id)},
         name=f"Climado {name}",
         manufacturer="Climado",
-        model="Presence-aware climate controller",
+        model=("Electric heater · Ontario ULO" if entry.data.get(CONF_ZONE_TYPE) == ELECTRIC_HEAT
+               else "Presence-aware climate controller"),
     )

@@ -23,7 +23,10 @@ from .const import (
     CONF_CLIMATE_ENTITY,
     CONF_ELECTRICITY_PLAN,
     CONF_RATE_PLAN,
+    CONF_ZONE_TYPE,
     DOMAIN,
+    ELECTRIC_HEAT,
+    ELECTRIC_PLATFORMS,
     PLATFORMS,
     SERVICE_CLEAR_PREARRIVAL,
     SERVICE_EXTEND_PREARRIVAL,
@@ -35,6 +38,7 @@ from .const import (
     VERSION,
 )
 from .coordinator import ClimadoCoordinator
+from .electric import ElectricHeatCoordinator
 from .rate import normalize_schedule, plan_to_dict
 
 CARD_URL = "/climado_static/climado-card.js"
@@ -58,30 +62,45 @@ _SET_PLAN_SCHEMA = vol.Schema({
 })
 
 
+def _platforms(entry):
+    return ELECTRIC_PLATFORMS if entry.data.get(CONF_ZONE_TYPE) == ELECTRIC_HEAT else PLATFORMS
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Climado from a config entry."""
     await _register_frontend(hass)
     controllers = hass.data.setdefault(DOMAIN, {})
+    if entry.data.get(CONF_ZONE_TYPE) not in (None, ELECTRIC_HEAT):
+        raise ConfigEntryError("Unknown Climado zone type")
     climate = {**entry.data, **entry.options}[CONF_CLIMATE_ENTITY]
     registered = er.async_get(hass).async_get(climate)
     original = entry.data.get("thermostat_registry_id")
     if original and (not registered or registered.id != original):
         raise ConfigEntryError("Configured thermostat no longer matches its registry entry")
-    if any(c.windows.climate_entity == climate for c in controllers.values()):
+    electric = entry.data.get(CONF_ZONE_TYPE) == ELECTRIC_HEAT
+    if electric and (not registered or registered.domain != "climate"
+                     or registered.platform != "ecobee" or registered.disabled_by
+                     or climate != entry.data[CONF_CLIMATE_ENTITY]):
+        raise ConfigEntryError("Electric heat requires the original Ecobee thermostat")
+    if any(c.thermostat_key[0] == climate for c in controllers.values()):
         raise ConfigEntryError("Another Climado entry already controls this thermostat")
     if registered and not original:
         # Bind pre-upgrade entries to their existing thermostat as well.
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, "thermostat_registry_id": registered.id}
         )
-    coordinator = ClimadoCoordinator(hass, entry)
+    coordinator = (ElectricHeatCoordinator if electric else ClimadoCoordinator)(hass, entry)
     controllers[entry.entry_id] = coordinator
     loading = hass.data.setdefault("climado_loading", set())
     loading.add(entry.entry_id)
     try:
-        # Restore numbers, times and switches before evaluating any commands.
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        await coordinator.async_restore_runtime()
+        # Electric entities read their shared, validated settings from the
+        # coordinator. Comfort entities restore their own values first.
+        if electric:
+            await coordinator.async_restore_runtime()
+        await hass.config_entries.async_forward_entry_setups(entry, _platforms(entry))
+        if not electric:
+            await coordinator.async_restore_runtime()
         await coordinator.async_setup_listeners()
         await coordinator.async_config_entry_first_refresh()
         entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -93,7 +112,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await coordinator.async_unload(save=False)
         finally:
             try:
-                await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+                await hass.config_entries.async_unload_platforms(entry, _platforms(entry))
             finally:
                 controllers.pop(entry.entry_id, None)
         raise
@@ -113,9 +132,9 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, _platforms(entry))
     if unloaded:
-        coordinator: ClimadoCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id)
         await coordinator.async_unload()
         if not hass.data[DOMAIN]:
             for service in (
@@ -145,6 +164,8 @@ def _register_services(hass: HomeAssistant) -> None:
             entry_id = next(iter(controllers))
         if entry_id not in controllers or entry_id in hass.data.get("climado_loading", ()):
             raise ServiceValidationError("Climado entry is not loaded")
+        if isinstance(controllers[entry_id], ElectricHeatCoordinator):
+            raise ServiceValidationError("This action is unavailable for an electric heat zone")
         return controllers[entry_id]
 
     async def _handle_start(call: ServiceCall) -> None:

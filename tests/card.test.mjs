@@ -29,6 +29,137 @@ function card(attributes) {
   return card;
 }
 
+function electricCard() {
+  const item = card({});
+  const calls = [];
+  const states = item.hass.states;
+  const ids = {};
+  const add = (domain, key, value, attributes) => {
+    const id = ids[key] = domain + ".renamed_" + key;
+    states[id] = {state:value, attributes:{climado_key:key, ...attributes}};
+    item.hass.entities[id] = {platform:"climado", config_entry_id:"garage-entry", device_id:"garage"};
+  };
+  add("sensor", "effective_mode", "monitoring", {
+    zone_type:"electric_heat", enabled:false, room_temperature:10.9, thermostat_target:9,
+    hvac_action:"idle", hvac_mode:"heat", planned_target:7, reported_at:new Date().toISOString(),
+  });
+  add("sensor", "rate_tier", "On-peak", {
+    profile:"weekday", tier_id:"on_peak", electricity_price:{status:"ready", per_kwh:0.377},
+    plan:{weekday:[[0, 7, "ultra_low"], [7, 16, "mid_peak"], [16, 21, "on_peak"],
+      [21, 23, "mid_peak"], [23, 24, "ultra_low"]]},
+    next_rate_change:{target:8, at:new Date(Date.now()+3600000).toISOString()},
+  });
+  add("switch", "enabled", "off");
+  add("number", "electric_day", "8.0", {min:7, max:9, step:0.5});
+  add("number", "electric_peak", "7.0", {min:7, max:8, step:0.5});
+  add("number", "electric_overnight", "9.0", {min:8, max:28, step:0.5});
+  item.hass.devices = {garage:{name:"Climado Garage"}};
+  item.hass.config = {time_zone:"America/Toronto"};
+  item.hass.callService = async (...args) => calls.push(args);
+  item.setConfig({entity:ids.effective_mode, rate_editor:true, climate:"climate.house"});
+  return {item, calls, ids, states, eff:states[ids.effective_mode], e:item._entities()};
+}
+
+test("garage preview separates observed and scheduled targets and hides house controls", () => {
+  const {item, e} = electricCard();
+  const out = item.render();
+  assert.match(out, /Garage/);
+  assert.match(out, /Plan preview <b>7°/);
+  assert.match(out, /class="target">9°/);
+  assert.match(out, /37\.7¢\/kWh/);
+  assert.doesNotMatch(out, /Heading Home|Climado control|Fuel|vacation|rate-settings|gear-toggle/i);
+  assert.equal(e.mode, undefined);
+});
+
+test("garage is selectable even if it is the only zone and its sensor was renamed", () => {
+  const {item, ids, states} = electricCard();
+  const Editor = classes.get("climado-card-editor");
+  const editor = new Editor();
+  editor.hass = item.hass;
+  editor.setConfig({entity:ids.effective_mode});
+  assert.equal(editor._schema().length, 1);
+  assert(editor._schema()[0].selector.entity.include_entities.includes(ids.effective_mode));
+  editor.setConfig({entity:"select.climado_mode"});
+  assert.equal(editor._schema().length, 3);
+  delete states["select.climado_mode"];
+  assert.equal(item.constructor.getStubConfig(item.hass).entity, ids.effective_mode);
+});
+
+test("garage controls send explicit, idempotent requests and wait for HA state", async () => {
+  const {item, calls, e, ids, states, eff} = electricCard();
+  const input = {value:"7.5"};
+  await item._electricChange(e, "electric_peak", 7, input);
+  assert.equal(input.value, "7");
+  await item._electricChange(e, "enable", "off");
+  states[ids.enabled].state = "on";
+  eff.attributes.enabled = true;
+  await item._electricChange(e, "enable", "off"); // obsolete click
+  await item._electricChange(e, "enable", "on");
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["number", "set_value", {entity_id:ids.electric_peak, value:7.5}],
+    ["switch", "turn_on", {entity_id:ids.enabled}],
+    ["switch", "turn_off", {entity_id:ids.enabled}],
+  ]));
+});
+
+for (const [name, change] of [
+  ["stale feedback", ({eff}) => { eff.attributes.reported_at = new Date(Date.now()-600001).toISOString(); }],
+  ["missing feedback", ({eff}) => { eff.attributes.reported_at = null; }],
+  ["failed coordinator", ({eff}) => { eff.state = "unavailable"; }],
+  ["missing sensor", ({ids, states}) => { delete states[ids.effective_mode]; }],
+  ["command pending", ({eff}) => { eff.attributes.command_pending = true; }],
+  ["device reassignment", ({item}) => { for (const r of Object.values(item.hass.entities)) r.device_id = "new"; }],
+  ["zone reassignment", ({item}) => { for (const r of Object.values(item.hass.entities)) r.config_entry_id = "new"; }],
+  ["non-Climado entity", ({item, ids}) => { item.hass.entities[ids.effective_mode].platform = "other"; }],
+]) {
+  test("garage ignores outdated changes after " + name, async () => {
+    const fixture = electricCard();
+    const {item, calls, e} = fixture;
+    change(fixture);
+    await item._electricChange(e, "enable", "off");
+    await item._electricChange(e, "electric_peak", 7, {value:"7.5"});
+    assert.deepEqual(calls, []);
+  });
+}
+
+test("garage remains disarmable on stale data and never reports cached activity", async () => {
+  const {item, ids, e, calls, states, eff} = electricCard();
+  Object.assign(eff.attributes, {hvac_action:"heating", reported_at:new Date(Date.now()-620000).toISOString()});
+  states[ids.enabled].state = "on";
+  assert.match(item.render(), /stale/);
+  assert.doesNotMatch(item.render(), /10\.9°|reports heating during peak|Following targets/);
+  await item._electricChange(e, "enable", "on");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1], "turn_off");
+});
+
+test("garage rejects bad steps, out-of-order values, changed inputs and concurrent clicks", async () => {
+  const {item, ids, e, calls, states} = electricCard();
+  for (const value of ["", "null", "NaN", "6.5", "8.5", "7.25", "7"]) {
+    await item._electricChange(e, "electric_peak", 7, {value});
+  }
+  await item._electricChange(e, "electric_peak", 8, {value:"7.5"});
+  states[ids.electric_peak].attributes.step = 0;
+  await item._electricChange(e, "electric_peak", 7, {value:"7.5"});
+  assert.equal(calls.length, 0);
+  await Promise.all([item._electricChange(e, "enable", "off"), item._electricChange(e, "enable", "off")]);
+  assert.equal(calls.length, 1);
+});
+
+test("garage hides missing prices, day profiles and overdue transitions", async () => {
+  const {item, calls, ids, e, states, eff} = electricCard();
+  const rate = states[ids.rate_tier];
+  rate.state = "unknown";
+  rate.attributes.profile = null;
+  eff.attributes.planned_target = null;
+  assert.doesNotMatch(item.render(), /37\.7¢|class="electric-track"|Weekday/);
+  assert.match(item.render(), /Workday sensor unavailable/);
+  rate.attributes.next_rate_change.at = new Date(Date.now()-3600000).toISOString();
+  assert.match(item.render(), /Waiting for the current schedule/);
+  await item._electricChange(e, "enable", "off");
+  assert.equal(calls.length, 0);
+});
+
 test("electricity plan discovery survives rename without replacing the comfort selector", async () => {
   const item = card({electricity_plan:"ULO"});
   item.hass.states['select.utility_choice'] = {state:'ULO',attributes:{climado_key:'electricity_plan'}};

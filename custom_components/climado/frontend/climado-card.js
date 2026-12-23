@@ -7,6 +7,7 @@
  * Config:
  *   type: custom:climado-card
  *   entity: select.climado_main_floor_mode   # any Climado entity; siblings auto-discovered
+ *   # For electric heat use sensor.climado_garage_effective_mode instead.
  *   # optional:
  *   # climate: climate.main_floor             # to show current room temp
  *   # rate_plan: { weekday: [[0,7,"ultra_low"],...], weekend: [...] }
@@ -54,6 +55,11 @@ const NUMBER_LIMITS = {
   heat_vacation: [10, 28, 0.5], heat_prearrival: [10, 28, 0.5],
   prearrival_target: [10, 30, 0.5], prearrival_lead_minutes: [0, 360, 15],
 };
+const ELECTRIC_TARGETS = [
+  ["electric_overnight", "Overnight", "11 pm – 7 am", "ultra_low"],
+  ["electric_peak", "On-peak", "4 – 9 pm on workdays", "on_peak"],
+  ["electric_day", "Other hours", "7 am – 11 pm outside peak", "mid_peak"],
+];
 const ROLES = [
   ["select", "mode", "mode", /_mode$/],
   ["select", "electricity_plan", "electricity_plan", /_electricity_plan$/],
@@ -70,6 +76,7 @@ const ROLES = [
   ["button", "prearrival", "prearrival", /_heading_home(?:_pre_cool)?$/],
   ["button", "resume", "resume", /_resume(?:_clear_overrides)?$/],
   ...Object.keys(NUMBER_LIMITS).map(key => ["number", key, key]),
+  ...ELECTRIC_TARGETS.map(([key]) => ["number", key, key]),
 ];
 
 const MODES = ["auto", "home", "away", "sleep", "vacation"];
@@ -129,10 +136,11 @@ class ClimadoCard extends LitElement {
   }
 
   static getStubConfig(hass) {
-    const sel = Object.keys(hass.states).find(
-      (e) => e.startsWith("select.") && e.includes("climado") && e.includes("mode")
-    );
-    return { entity: sel || "" };
+    const ids = Object.keys(hass.states);
+    const sel = ids.find(e => e.startsWith("select.") && (hass.states[e].attributes?.climado_key === "mode"
+      || (e.includes("climado") && e.endsWith("_mode"))));
+    const electric = ids.find(e => e.startsWith("sensor.") && hass.states[e].attributes?.zone_type === "electric_heat");
+    return { entity: sel || electric || "" };
   }
 
   setConfig(config) {
@@ -217,6 +225,10 @@ class ClimadoCard extends LitElement {
       if (matches.length === 1) found[role] = matches[0].id;
     }
     const entry = this._attr(found.effective_mode, "system_control")?.entry_id;
+    if (this._attr(found.effective_mode, "zone_type") === "electric_heat") {
+      found.electricDevice = device;
+      found.electricEntry = anchor.config_entry_id;
+    }
     const registryEntry = reg[found.effective_mode]?.config_entry_id || anchor.config_entry_id;
     if (!registryEntry || registryEntry === entry) found.entry_id = entry;
     return found;
@@ -261,6 +273,60 @@ class ClimadoCard extends LitElement {
       this._rateError = err?.message || "Electricity plan could not be changed";
     } finally {
       this._rateBusy = false;
+    }
+  }
+
+  _electricReport(e) {
+    const state = this._state(e.effective_mode);
+    const ready = this._available(e.effective_mode) && !!e.electricDevice;
+    const a = ready ? state.attributes : {};
+    const age = Date.now() - Date.parse(a.reported_at);
+    const fresh = age >= 0 && age < 600000 && ["heat", "off"].includes(a.hvac_mode);
+    const mode = !ready ? "unavailable" : a.hvac_mode && !fresh && !a.command_error ? "stale" : state.state;
+    const enabled = this._state(e.enable)?.state;
+    const change = this._attr(e.tier, "next_rate_change");
+    const timely = Date.parse(change?.at) > Date.now();
+    const canStart = timely && fresh && a.hvac_mode === "heat" && a.enabled === false && !a.command_pending
+      && ["monitoring", "check_thermostat"].includes(mode);
+    return {a, fresh, mode, enabled, canStart, change, timely};
+  }
+
+  _electricValues(e, key) {
+    const id = e[key];
+    if (!this._available(id)) return [];
+    const [lo, hi, step] = ["min", "max", "step"].map(k => numericValue(this._attr(id, k)));
+    if (!(lo >= 7 && hi >= lo && hi <= 28 && [0.5, 1].includes(step))) return [];
+    return Array.from({length: Math.floor((hi - lo) / step) + 1}, (_, i) => lo + i * step);
+  }
+
+  async _electricChange(e, key, previous, input) {
+    const current = this._entities();
+    const id = e[key];
+    const next = numericValue(input?.value);
+    if (input) input.value = String(numericValue(this._state(id)?.state) ?? "");
+    if (this._targetBusy || !e.electricDevice || current.electricDevice !== e.electricDevice
+        || current.electricEntry !== e.electricEntry || current.effective_mode !== e.effective_mode
+        || !id || current[key] !== id || !this._available(id)) return;
+    const {a, fresh, enabled, canStart} = this._electricReport(current);
+    let args;
+    if (key === "enable") {
+      if (enabled !== previous || !(enabled === "on" || (enabled === "off" && canStart))) return;
+      args = ["switch", enabled === "on" ? "turn_off" : "turn_on", {entity_id:id}];
+    } else {
+      if (!fresh || a.command_pending || !ELECTRIC_TARGETS.some(([role]) => role === key)
+          || previous !== numericValue(this._state(id)?.state) || previous === next
+          || !this._electricValues(current, key).includes(next)) return;
+      args = ["number", "set_value", {entity_id:id, value:next}];
+    }
+    const config = this._config;
+    this._targetBusy = true;
+    this._actionError = null;
+    try {
+      await this.hass.callService(...args);
+    } catch (err) {
+      if (config === this._config) this._actionError = err?.message || "Schedule change failed";
+    } finally {
+      if (config === this._config) this._targetBusy = false;
     }
   }
 
@@ -570,6 +636,7 @@ class ClimadoCard extends LitElement {
   }
 
   _renderCard(e) {
+    if (e.electricDevice) return this._renderElectric(e);
     if (!e.mode) {
       return html`<ha-card
         ><div class="pad">Climado entity not found: ${this._config.entity}</div></ha-card
@@ -798,6 +865,122 @@ class ClimadoCard extends LitElement {
       return numericValue(climate.attributes.current_temperature);
     }
     return null;
+  }
+
+  _electricTimeline(e) {
+    const profile = this._attr(e.tier, "profile");
+    const blocks = this._attr(e.tier, "plan")?.[profile];
+    if (!["weekday", "weekend"].includes(profile) || !Array.isArray(blocks)) return "";
+    const parts = this._zoneTime({hour:"numeric", minute:"2-digit", hourCycle:"h23", numberingSystem:"latn"})
+      .formatToParts(Date.now());
+    const part = type => Number(parts.find(p => p.type === type)?.value);
+    const position = (part("hour") + part("minute") / 60) / 24 * 100;
+    return html`<div class="electric-track" aria-hidden="true" dir="ltr">
+      ${blocks.map(([from, to, tier]) => html`<span class="${tier}" style="flex:${to-from}">
+        <small>${from % 12 || 12}${from < 12 ? "a" : "p"}</small></span>`)}
+      <i style="left:${position}%"></i>
+    </div>`;
+  }
+
+  _electricTarget(e, [key, title, period, tier], editable) {
+    const values = this._electricValues(e, key);
+    const value = numericValue(this._state(e[key])?.state);
+    const ready = values.includes(value);
+    return html`<label class="electric-setting">
+      <i class="dot ${tier}"></i>
+      <span>${title}<small>${period}</small></span>
+      <select aria-label=${`${title} heating target`} ?disabled=${!ready || !editable}
+        @change=${ev => this._electricChange(e, key, value, ev.currentTarget)}>
+        ${ready ? values.map(n => html`<option value=${n} .selected=${n === value}>${n} °C</option>`)
+          : html`<option>—</option>`}
+      </select>
+    </label>`;
+  }
+
+  _renderElectric(e) {
+    const device = this.hass.devices?.[e.electricDevice];
+    const zone = (device?.name_by_user || device?.name || "").replace(/^Climado\s+/i, "");
+    const {a, fresh, mode, enabled, canStart, change, timely} = this._electricReport(e);
+    const on = enabled === "on";
+    const report = !fresh ? null : a.hvac_mode === "off" ? "off" : a.hvac_action;
+    const heating = report === "heating";
+    const activity = {heating:"Heating", idle:"Idle", fan:"Fan", off:"Off"}[report] || "No activity report";
+    const tier = timely && this._available(e.tier) && this._attr(e.tier, "tier_id");
+    const price = tier && this._attr(e.tier, "electricity_price");
+    const amount = price?.status === "ready" ? numericValue(price.per_kwh) : null;
+    const target = timely ? numericValue(a.planned_target) : null;
+    const next = timely ? numericValue(change.target) : null;
+    const warnings = {
+      unavailable: "Climado is unavailable.",
+      thermostat_unavailable: "Ecobee is unavailable. The last target may still apply.",
+      stale: "Ecobee readings are stale. Waiting for a fresh report.",
+      thermostat_changed: "Thermostat identity changed. Check the zone setup.",
+      unsupported: "Check that the Ecobee supports Heat and these Celsius targets.",
+      invalid_reading: "Waiting for valid Ecobee temperatures.",
+      workday_unknown: "Workday sensor unavailable. No new peak target will be sent.",
+      manual_hold: "Ecobee hold or preset takes priority over the schedule.",
+      thermostat_off: "Ecobee is off. Climado will leave it off.",
+      vacation: "Ecobee vacation is active. The schedule will wait.",
+      waiting: "Waiting for Ecobee to confirm the new target.",
+      releasing: "Waiting for Ecobee to resume its program.",
+      check_thermostat: a.command_error || "Check the Ecobee before enabling the schedule.",
+    };
+    const message = warnings[mode] || (!timely ? "Waiting for the current schedule." :
+      !tier ? "Workday sensor unavailable. Today’s rate is unknown." : "");
+    const status = !["on", "off"].includes(enabled) ? "Control unavailable" :
+      !on ? (a.hold_owned || a.command_pending ? "Off · Release pending" : "Off · Ecobee in control") :
+      mode === "scheduled" && timely ? "On · Following targets" :
+      mode === "waiting" ? "On · Waiting for Ecobee" : "On · Paused";
+    const edit = fresh && !this._targetBusy && !a.command_pending;
+    return html`<ha-card class="electric">
+      <div class="head">
+        <ha-icon icon="mdi:radiator"></ha-icon>
+        ${zone ? html`<strong class="zone">${zone}</strong>` : ""}
+        <div class="mode">Electric heat</div>
+        <time>${this._fmt(Date.now())}</time>
+      </div>
+      <div class="measures">
+        <div><div class="rlbl">Room</div><span class="rval">${this._temp(fresh ? a.room_temperature : null)}</span></div>
+        <div class="temps"><div class="tlabel">Ecobee target</div>
+          <div class="target">${this._temp(fresh && a.hvac_mode === "heat" ? a.thermostat_target : null)}</div></div>
+      </div>
+      <div class="equipment-status">
+        ${fresh ? html`<span class="activity ${heating ? "hot" : ""}">
+          <ha-icon icon=${heating ? "mdi:radiator" : "mdi:thermometer"}></ha-icon>${activity}
+        </span>` : ""}
+        ${!fresh ? "No current Ecobee reading" : Date.now() - Date.parse(a.reported_at) < 15000
+          ? "Just reported" : `Reported ${this._elapsed(a.reported_at)} ago`}
+      </div>
+      <div class="alerts" role="status">
+        ${message ? html`<div class=${mode === "check_thermostat" ? "system-error" : "notice"}>${message}</div>` : ""}
+        ${heating && tier === "on_peak" ? html`<div class="warning">Ecobee reports heating during peak.</div>` : ""}
+        ${this._actionError ? html`<div class="system-error">${this._actionError}</div>` : ""}
+      </div>
+      <div class="electric-plan">
+        <div class="electric-line">
+          <strong><i class="dot ${tier || ""}"></i>ULO · ${TIERS[tier]?.name || "Rate unknown"}</strong>
+          ${amount === null ? "" : html`<span title="Energy only · CAD">${(amount * 100).toFixed(1)}¢/kWh</span>`}
+        </div>
+        <div class="electric-line electric-now">
+          <span>${on ? "Scheduled now" : "Plan preview"} <b>${this._temp(target)}</b></span>
+          ${!timely ? "" : html`<span>${next === null ? "Recheck" : this._temp(next)} at ${this._fmt(change.at, true)}</span>`}
+        </div>
+        ${timely ? this._electricTimeline(e) : ""}
+      </div>
+      <div class="electric-line electric-control">
+        <span><strong>Electric schedule</strong><small>${status}</small></span>
+        <button class="electric-toggle" type="button" role="switch" aria-label="Electric schedule" aria-checked=${on}
+          ?disabled=${this._targetBusy || !(on || (enabled === "off" && canStart))}
+          @click=${() => this._electricChange(e, "enable", enabled)}><span></span></button>
+      </div>
+      <details class="electric-targets">
+        <summary>Heating targets<span class="summary-value">${this._attr(e.tier, "profile")
+          ? this._profileLabel(this._attr(e.tier, "profile")) : ""}</span></summary>
+        ${ELECTRIC_TARGETS.map(row => this._electricTarget(e, row, edit))}
+        <div class="control-note">Ecobee can still heat during peak. Room temperature can fall below the target.</div>
+        <div class="control-note">Times use Home Assistant’s time zone. Rates cover electricity only, in CAD.</div>
+      </details>
+    </ha-card>`;
   }
 
   _rateSummary(e, tier, tierId, plan) {
@@ -1522,6 +1705,54 @@ class ClimadoCard extends LitElement {
       .equipment-status { color: var(--muted); margin: 11px 0; font-size: 13px; }
       .activity { padding: 5px 10px; border-radius: 20px; background: var(--subtle); font-weight: 550; color: var(--ink); }
       .activity ha-icon { --mdc-icon-size: 16px; }
+      .electric .equipment-status { margin: 11px 0 16px; }
+      .electric-plan { border-radius: 14px; padding: 13px 14px; background: var(--subtle); }
+      .electric-line {
+        display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+        gap: 3px 9px; font-size: 14px;
+      }
+      .electric-line strong { font-size: 15px; font-weight: 600; }
+      .electric-now { color: var(--muted); margin-top: 6px; font-size: 13px; }
+      .electric-now b { color: var(--ink); font-size: 15px; margin-inline-start: 3px; }
+      .electric .dot { background: var(--muted); }
+      .electric :is(.dot, .electric-track span).ultra_low { background: #118d95; }
+      .electric :is(.dot, .electric-track span):is(.mid_peak, .off_peak) { background: #889ead; }
+      .electric :is(.dot, .electric-track span).on_peak { background: #d77529; }
+      .electric-track { display: flex; position: relative; margin: 15px 0 20px; height: 9px; }
+      .electric-track span { position: relative; border-right: 1px solid var(--surface); }
+      .electric-track span:first-child { border-radius: 4px 0 0 4px; }
+      .electric-track span:nth-last-child(2) { border-radius: 0 4px 4px 0; border: none; }
+      .electric-track small {
+        position: absolute; left: 0; top: 13px; white-space: nowrap;
+        transform: translateX(-50%); font-size: 11px; color: var(--muted);
+      }
+      .electric-track span:first-child small { transform: none; }
+      .electric-track i {
+        position: absolute; width: 11px; height: 17px; top: -4px; transform: translateX(-50%);
+        border: 2px solid var(--surface); border-radius: 6px; background: var(--ink);
+      }
+      .electric-control { margin: 14px 0; }
+      .electric-control small, .electric-setting small { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
+      .electric-toggle {
+        padding: 6px 0 6px 8px; min-height: 44px; border: 0; cursor: pointer;
+        background: transparent; border-radius: 22px; display: grid; place-items: center;
+      }
+      .electric-toggle span {
+        display: flex; align-items: center; padding: 3px; width: 46px; height: 27px; border-radius: 20px;
+        background: var(--muted);
+      }
+      .electric-toggle span::before { content: ""; width: 21px; height: 21px; border-radius: 50%; background: var(--surface); }
+      .electric-toggle[aria-checked=true] span { background: var(--accent); justify-content: end; }
+      .electric-toggle:disabled, .electric-setting select:disabled { opacity: .55; cursor: not-allowed; }
+      .electric-setting {
+        display: grid; grid-template-columns: auto minmax(0, 1fr) 90px; gap: 6px;
+        align-items: center; padding-block: 6px; font-weight: 550;
+      }
+      .electric-setting small { font-weight: 400; }
+      .electric-setting select {
+        border: 1px solid var(--line); border-radius: 9px; height: 44px; padding: 6px;
+        color: var(--ink); background: var(--surface); font: inherit; font-size: 16px;
+      }
       .hot { background: var(--warm-bg); color: var(--warm); }
       .cold { background: var(--tint); color: var(--accent); }
       .alerts > * { margin: 7px 0; }
@@ -1702,6 +1933,9 @@ class ClimadoCard extends LitElement {
         .modebtn { font-size: 12px; }
       }
       @container (max-width: 359px) {
+        .electric-plan { padding: 11px 9px; }
+        .electric-track small { font-size: 10px; }
+        .electric-track span:nth-last-child(2) small { transform: translateX(-41%); }
         ha-card { padding-inline: 11px; }
         summary, .heating-targets summary { gap: 7px; font-size: 13px; }
         .modes { gap: 3px; }
@@ -1729,8 +1963,18 @@ class ClimadoCardEditor extends LitElement {
   }
 
   _schema() {
+    const states = this.hass.states;
+    const zones = Object.keys(states).filter(id => {
+      const a = states[id].attributes || {};
+      return (id.startsWith("select.") && (a.climado_key === "mode" ||
+        (this.hass.entities?.[id]?.platform === "climado" && id.endsWith("_mode")))) ||
+        (id.startsWith("sensor.") && a.zone_type === "electric_heat");
+    });
+    const entity = {name:"entity", selector:{entity:zones.length ? {include_entities:zones} :
+      {filter:{domain:["select", "sensor"], integration:"climado"}}}};
+    if (states[this._config.entity]?.attributes?.zone_type === "electric_heat") return [entity];
     return [
-      { name: "entity", selector: { entity: { domain: "select" } } },
+      entity,
       { name: "climate", selector: { entity: { domain: "climate" } } },
       { name: "rate_editor", selector: { boolean: {} } },
     ];
@@ -1754,7 +1998,7 @@ class ClimadoCardEditor extends LitElement {
       .schema=${this._schema()}
       .computeLabel=${(s) =>
         ({
-          entity: "Climado mode entity",
+          entity: "Climado zone",
           climate: "Thermostat (optional)",
           rate_editor: "Enable rate-plan editor",
         }[s.name] || s.name)}
@@ -1770,9 +2014,9 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "climado-card",
   name: "Climado Card",
-  description: "Presence + TOU/ULO rate control for Climado zones.",
+  description: "Home comfort and electric heating schedules for Climado zones.",
   preview: true,
   documentation: "https://github.com/tvanbave/climado",
 });
 
-console.info("%c CLIMADO-CARD %c 0.4.0b14 ", "background:#1565c0;color:#fff", "");
+console.info("%c CLIMADO-CARD %c 0.4.0b15 ", "background:#1565c0;color:#fff", "");

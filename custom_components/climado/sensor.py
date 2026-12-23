@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import ClimadoCoordinator
+from .electric import ElectricHeatCoordinator
 from .entity import device_info
 
 
@@ -101,8 +102,16 @@ SENSORS: tuple[ClimadoSensorDescription, ...] = (
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: ClimadoCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(ClimadoSensor(coordinator, entry, desc) for desc in SENSORS)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    descriptions = SENSORS
+    if isinstance(coordinator, ElectricHeatCoordinator):
+        descriptions = tuple(
+            replace(d, name="Scheduled target") if d.key == "resolved_target" else d
+            for d in SENSORS
+            if d.key in ("electricity_price", "effective_mode", "resolved_target",
+                         "rate_tier", "running_equipment")
+        )
+    async_add_entities(ClimadoSensor(coordinator, entry, desc) for desc in descriptions)
 
 
 class ClimadoSensor(CoordinatorEntity, SensorEntity):
@@ -113,7 +122,7 @@ class ClimadoSensor(CoordinatorEntity, SensorEntity):
 
     def __init__(
         self,
-        coordinator: ClimadoCoordinator,
+        coordinator: ClimadoCoordinator | ElectricHeatCoordinator,
         entry: ConfigEntry,
         description: ClimadoSensorDescription,
     ) -> None:
@@ -134,6 +143,8 @@ class ClimadoSensor(CoordinatorEntity, SensorEntity):
     def _details(self):
         data = self.coordinator.data or {}
         if self.entity_description.key == "effective_mode":
+            if isinstance(self.coordinator, ElectricHeatCoordinator):
+                return data.get("electric", {})
             return {
                 "system_control": data.get("system_control"),
                 "presence_configured": data.get("presence_configured"),
