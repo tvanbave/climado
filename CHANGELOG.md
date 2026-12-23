@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0b14 - Dashboard and Heading Home
+
+- Put current and target temperatures side by side, move comfort modes up,
+  and combine selected heating source and observed activity in one row.
+- Preview seasonal Heading Home settings. Show elapsed progress, remaining
+  time, an end time and a conditional Away target. Add a guarded 30-minute
+  extension, a trip-only cancellation and an hour of recent trip information.
+- Keep failed commands, heating alerts, window warnings, stale readings and
+  urgent Off controls visible with equipment settings closed.
+- Keep the current price and next rate change visible independently of comfort
+  transitions. Add touch and keyboard controls to the optional ULO editor.
+- Keep existing dashboard configuration, entity IDs and saved settings.
+  See the [upgrade and recovery guide](docs/releases/0.4.0b14.md).
+
 ## 0.4.0b13 - Equipment confirmation and restart recovery
 
 - Pause scheduled actions during a reported native Ecobee vacation. Verify a

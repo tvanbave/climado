@@ -804,3 +804,60 @@ async def test_failed_second_entry_setup_does_not_publish_as_service_target(stat
     assert first.entry_id in hass.data["climado"]
     with pytest.raises(ServiceValidationError):
         await hass.services.async_call("climado", "clear_pre_arrival", {}, blocking=True)
+
+
+async def test_heading_home_ha_service_routing_expiry_guards_and_settings(station):
+    from datetime import datetime, timedelta
+
+    hass, calls = station
+    hass.states.async_set("person.test", "not_home")
+    en = make_entry(prearrival_lead_minutes=180)
+    await hass.config_entries.async_add(en)
+    await hass.async_block_till_done()
+    c = hass.data["climado"][en.entry_id]
+    roles = {s.attributes["climado_key"]: s.entity_id for s in hass.states.async_all()
+             if s.attributes.get("climado_key")}
+    assert hass.services.has_service("climado", "extend_pre_arrival")
+    assert hass.states.get(roles["rate_tier"]).attributes["next_rate_change"]["at"]
+
+    async def action(domain, service, **data):
+        await hass.services.async_call(domain, service, data, blocking=True)
+        await hass.async_block_till_done()
+        await c.async_refresh()
+
+    def trip():
+        return hass.states.get(roles["effective_mode"]).attributes
+
+    await action("select", "select_option", entity_id=roles["mode"], option="away")
+    await action("button", "press", entity_id=roles["prearrival"])
+    start, first = trip()["prearrival_started_at"], trip()["prearrival_until"]
+    assert datetime.fromisoformat(first) - datetime.fromisoformat(start) == timedelta(hours=3)
+    await action("number", "set_value", entity_id=roles["prearrival_lead_minutes"], value=60)
+    await action("number", "set_value", entity_id=roles["prearrival_target"], value=24)
+    with pytest.raises(ServiceValidationError):
+        await action("climado", "extend_pre_arrival", entry_id="stale", expected_until=first)
+    calls.clear()
+    await action("climado", "extend_pre_arrival", entry_id=en.entry_id, expected_until=first)
+    second = trip()["prearrival_until"]
+    assert datetime.fromisoformat(second) - datetime.fromisoformat(first) == timedelta(minutes=30)
+    assert trip()["prearrival_started_at"] == start and trip()["prearrival_target"] == 23
+    assert not calls
+    for service in ("extend_pre_arrival", "clear_pre_arrival"):
+        with pytest.raises(ServiceValidationError, match="changed or ended"):
+            await action("climado", service, entry_id=en.entry_id, expected_until=first)
+    assert trip()["prearrival_active"]
+    assert not calls
+    await action("climado", "clear_pre_arrival", entry_id=en.entry_id, expected_until=second)
+    assert trip()["prearrival_result"]["reason"] == "cancelled"
+    assert not trip()["prearrival_active"]
+    await action("select", "select_option", entity_id=roles["mode"], option="vacation")
+    await action("button", "press", entity_id=roles["prearrival"])
+    assert trip()["prearrival_target"] == 24
+    assert datetime.fromisoformat(trip()["prearrival_until"]) - datetime.fromisoformat(
+        trip()["prearrival_started_at"]
+    ) == timedelta(hours=1)
+    with pytest.raises(ServiceValidationError):
+        await action("climado", "clear_pre_arrival", entry_id=en.entry_id, expected_until=second)
+    assert trip()["prearrival_active"]
+    await hass.config_entries.async_unload(en.entry_id)
+    assert not hass.services.has_service("climado", "extend_pre_arrival")

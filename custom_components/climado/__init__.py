@@ -26,6 +26,7 @@ from .const import (
     DOMAIN,
     PLATFORMS,
     SERVICE_CLEAR_PREARRIVAL,
+    SERVICE_EXTEND_PREARRIVAL,
     SERVICE_RECOVER_FUEL_AUTOMATION,
     SERVICE_SET_FUEL_AUTOMATION,
     SERVICE_SET_RATE_PLAN,
@@ -119,6 +120,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.data[DOMAIN]:
             for service in (
                 SERVICE_START_PREARRIVAL,
+                SERVICE_EXTEND_PREARRIVAL,
                 SERVICE_CLEAR_PREARRIVAL,
                 SERVICE_SET_RATE_PLAN,
                 SERVICE_SET_SYSTEM_MODE,
@@ -162,10 +164,15 @@ def _register_services(hass: HomeAssistant) -> None:
                 raise ServiceValidationError(str(err)) from err
         await coordinator.async_request_refresh()
 
+    async def _handle_extend(call: ServiceCall) -> None:
+        await target(call).async_extend_prearrival(call.data["expected_until"])
+
     async def _handle_clear(call: ServiceCall) -> None:
         coordinator = target(call)
         async with coordinator._evaluation_lock:
-            coordinator.clear_prearrival()
+            if "expected_until" in call.data:
+                coordinator.check_prearrival(call.data["expected_until"])
+            coordinator.clear_prearrival("cancelled")
         await coordinator.async_request_refresh()
 
     async def _handle_set_plan(call: ServiceCall) -> None:
@@ -218,7 +225,12 @@ def _register_services(hass: HomeAssistant) -> None:
         DOMAIN, SERVICE_START_PREARRIVAL, _handle_start, schema=_START_SCHEMA
     )
     hass.services.async_register(
-        DOMAIN, SERVICE_CLEAR_PREARRIVAL, _handle_clear, schema=vol.Schema({vol.Optional("entry_id"): str})
+        DOMAIN, SERVICE_EXTEND_PREARRIVAL, _handle_extend,
+        schema=vol.Schema({vol.Required("entry_id"): str, vol.Required("expected_until"): str}),
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_CLEAR_PREARRIVAL, _handle_clear,
+        schema=vol.Schema({vol.Optional("entry_id"): str, vol.Optional("expected_until"): str}),
     )
     hass.services.async_register(
         DOMAIN, SERVICE_SET_RATE_PLAN, _handle_set_plan, schema=_SET_PLAN_SCHEMA

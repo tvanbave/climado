@@ -33,7 +33,7 @@ def test_home_assistant_validates_every_service_description():
         target = description["fields"]["entry_id"]
         assert target["selector"]["config_entry"]["integration"] == "climado"
         assert bool(target.get("required")) is (
-            name in {"set_system_mode", "set_fuel_automation", "recover_fuel_automation"}
+            name in {"set_system_mode", "set_fuel_automation", "recover_fuel_automation", "extend_pre_arrival"}
         )
 
 

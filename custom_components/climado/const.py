@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "climado"
-VERSION = "0.4.0b13"
+VERSION = "0.4.0b14"
 
 PLATFORMS = [
     Platform.SELECT,
@@ -104,6 +104,7 @@ SELECT_MODES = [MODE_AUTO, MODE_HOME, MODE_AWAY, MODE_SLEEP, MODE_VACATION]
 
 # ---- Services ----
 SERVICE_START_PREARRIVAL = "start_pre_arrival"
+SERVICE_EXTEND_PREARRIVAL = "extend_pre_arrival"
 SERVICE_CLEAR_PREARRIVAL = "clear_pre_arrival"
 SERVICE_SET_RATE_PLAN = "set_rate_plan"
 SERVICE_SET_SYSTEM_MODE = "set_system_mode"

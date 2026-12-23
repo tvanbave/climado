@@ -122,9 +122,14 @@ test("Heading home is selectable only from Away or Vacation", async () => {
     item.hass.states["sensor.climado_effective_mode"].state = mode;
     assert.equal(item._canHeadHome(item._entities()),true);
     await item._headingHome(item._entities());
+    assert.equal(item._canHeadHome(item._entities()),false,"Wait for HA before accepting another press");
+    await item._headingHome(item._entities());
+    item.hass.states["sensor.climado_effective_mode"].attributes.prearrival_active = true;
+    item.render();
+    item.hass.states["sensor.climado_effective_mode"].attributes.prearrival_active = false;
   }
   assert.equal(calls,2);
-  assert.match(item.render(), /class="action ghost"[^>]*aria-label="Heading home"/);
+  assert.match(item.render(), /class="action start-trip"[^>]*aria-label="Heading home"/);
   item.hass.states["sensor.climado_effective_mode"].attributes.prearrival_active = true;
   assert.equal(item._canHeadHome(item._entities()),false);
   assert.match(item.render(), /Heading home is active/);
@@ -221,7 +226,7 @@ test("auto closure does not promise to clear a manual pause", () => {
 test("selected gas does not imply the furnace is running", () => {
   const item = card({ hvac_mode: "heat", hvac_action: "idle", selected_source: "gas", running_source: "idle" });
   const view = item.render();
-  assert.match(view, /Selected: Gas furnace/);
+  assert.match(view, /Gas furnace selected/);
   assert.match(view, />Idle<\/span>/);
   assert.doesNotMatch(view, />Gas furnace<\/span>/);
 });
@@ -238,7 +243,7 @@ test("heat-cost recommendation shows a range and never claims automatic switchin
   assert.match(view, /Advisory only/);
   assert.match(view, /Heat pump estimated cheaper/);
   assert.match(view, /3.00–4.00/);
-  assert.match(view, /Selected: Gas furnace/);
+  assert.match(view, /Gas furnace selected/);
   assert.doesNotMatch(view, /Automatic fuel/);
 });
 
@@ -305,15 +310,16 @@ test("Automatic identifies both selected sources independently of activity and n
     const item = systemCard({hvac_mode:"heat",heat_source:source});
     const attrs = item.hass.states["sensor.climado_effective_mode"].attributes;
     Object.assign(attrs, {auto_fuel:{enabled:true,target:source === "gas" ? "heat_pump" : "gas"},hvac_action:"idle"});
-    const render = () => item._renderAutomaticSource(item._entities(), attrs.system_control, attrs.auto_fuel, attrs.thermostat_feedback);
-    assert.match(render(), new RegExp(`Automatic · ${label}`));
-    assert.match(render(), /Selected source · Idle/);
+    const render = () => item._renderEquipment(item._entities(), attrs.system_control, attrs.auto_fuel, attrs.thermostat_feedback);
+    assert.match(render(), new RegExp(`${label} selected · Automatic`));
+    assert.match(render(), />Idle<\/span>/);
     attrs.thermostat_feedback = {source:"local",fresh:true,hvac_action:"heating"};
-    assert.match(render(), /Selected source · Heating/);
+    assert.match(render(), />Heating<\/span>/);
     attrs.thermostat_feedback.hvac_action = "fan";
-    assert.match(render(), /Selected source · Fan only/);
+    assert.match(render(), />Fan only<\/span>/);
     attrs.auto_fuel.enabled = false;
-    assert.equal(render(), "");
+    assert.match(render(), /selected · Manual/);
+    assert.doesNotMatch(render(), /Automatic/);
   }
 });
 
@@ -321,9 +327,9 @@ test("Automatic source status distinguishes handoff, pause and unconfirmed fuel"
   const item = systemCard({hvac_mode:"heat",heat_source:"gas"});
   const attrs = item.hass.states["sensor.climado_effective_mode"].attributes;
   attrs.auto_fuel = {enabled:true,phase:"stopping",target:"heat_pump"};
-  const render = () => item._renderAutomaticSource(item._entities(), attrs.system_control, attrs.auto_fuel, attrs.thermostat_feedback);
+  const render = () => item._renderEquipment(item._entities(), attrs.system_control, attrs.auto_fuel, attrs.thermostat_feedback);
   assert.match(render(), /Switching to Heat pump/);
-  assert.doesNotMatch(render(), /Selected source/);
+  assert.doesNotMatch(render(), /selected ·/);
   attrs.windows_open = true;
   assert.match(render(), /Automatic paused/);
   assert.match(render(), /Windows open/);
@@ -349,7 +355,7 @@ test("restoration shows locally reported target and saved fuel intent without co
   assert.match(view, /class="target">21°/);
   assert.match(view, /Target reported locally; Ecobee confirmation pending/);
   assert.match(view, /Restoring Gas furnace · awaiting Ecobee confirmation/);
-  assert.doesNotMatch(view, /Selected: Gas furnace/);
+  assert.doesNotMatch(view, /Gas furnace selected/);
   assert.doesNotMatch(view, /class="mode">Windows open/);
   for (const source of ["Heat pump","Gas furnace","Automatic"]) {
     assert.match(view, new RegExp(`aria-label=Heating source ${source}\\s+aria-pressed=false`));
@@ -651,8 +657,8 @@ test("cloud Off is not shown as the selected heating source during local mode di
   const item = card({ hvac_mode: "off", selected_source: "off", thermostat_feedback: {
     source: "local", fresh: true, hvac_mode: "heat", hvac_action: "heating", mode_disagreement: true,
   }});
-  assert.match(item.render(), /Heating source: waiting for Ecobee confirmation/);
-  assert.doesNotMatch(item.render(), /Selected: Off/);
+  assert.match(item.render(), /Source unconfirmed/);
+  assert.doesNotMatch(item.render(), /Off selected|System off/);
 });
 
 function setup({ zone = "test", attributes = {}, plan, scheme = "ULO" } = {}) {
@@ -876,4 +882,250 @@ test("Window recovery and cancelling Automatic show the consequences of Off",()=
   assert.match(card.render(),/can leave heating off/);
   assert.match(card.render(),/Choose Off to cancel the failed window restoration/);
   assert.equal(card._canSetSystem(system,"off"),true);
+});
+
+function journey(extra = {}) {
+  const {card: item, states, calls, tier} = setup({plan:ulo, attributes:{
+    hvac_mode:"heat",hvac_action:"idle",prearrival_active:true,prearrival_target:21.5,
+    prearrival_away_target:17,prearrival_started_at:new Date(Date.now()-7200000).toISOString(),
+    prearrival_until:new Date(Date.now()+3600000).toISOString(),...extra,
+  }});
+  for (const [domain,key,value] of [
+    ["number","heat_prearrival","21.5"],["number","prearrival_lead_minutes","180.0"],
+    ["number","prearrival_target","23.0"],["button","prearrival","unknown"],["button","resume","unknown"],
+  ]) {
+    const id=domain+".renamed_"+key;
+    states[id]={state:value,attributes:{climado_key:key}};
+    item.hass.entities[id]={device_id:"test"};
+  }
+  item.hass.config={time_zone:"America/Toronto"};
+  Object.assign(item.hass.services.climado,{extend_pre_arrival:{},clear_pre_arrival:{}});
+  const e=item._entities();
+  states[e.effective_mode].state="pre_arrival";
+  states[e.target].state="21.5";
+  states[e.reason].state="pre_arrival_heat";
+  const attrs=states[e.effective_mode].attributes;
+  return {item,states,calls,tier,e,attrs,until:attrs.prearrival_until};
+}
+
+test("Trip countdown comes from HA, with no action dispatched while rendering",()=>{
+  const {item,attrs,calls}=journey();
+  assert.match(item.render(), /1 h left/);
+  assert.match(item.render(), /time elapsed/);
+  assert.match(item.render(), /the target returns to 17°/);
+  assert.match(item.render(), /End preheat/);
+  attrs.prearrival_away_target=null;
+  assert.match(item.render(), /then follows your current settings/);
+  assert.doesNotMatch(item.render(), /returns to/);
+  attrs.prearrival_until=new Date(Date.now()+59000).toISOString();
+  assert.match(item.render(), /1 min left/);
+  attrs.prearrival_until=new Date(Date.now()-1).toISOString();
+  assert.match(item.render(), /Time is up/);
+  assert.equal(calls.length,0);
+});
+
+test("An extension sends exactly one guarded request until HA acknowledges the new end", async()=>{
+  const {item,e,until,calls,attrs}=journey();
+  await Promise.all([item._tripAction(e,"extend",until),item._tripAction(e,"extend",until)]);
+  await item._tripAction(e,"cancel",until);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].name,"extend_pre_arrival");
+  assert.deepEqual({...calls[0].data},{entry_id:"test",expected_until:until});
+  assert.equal(attrs.prearrival_until,until);
+  assert.match(item.render(),/Waiting for Heading Home confirmation/);
+  const next=attrs.prearrival_until=new Date(Date.parse(until)+1800000).toISOString();
+  assert.match(item.render(),/1 h 30 min left/);
+  assert.equal(item._tripPending,null);
+  await item._tripAction(e,"cancel",until);
+  assert.equal(calls.length,1);
+  await item._tripAction(e,"cancel",next);
+  assert.equal(calls[1].name,"clear_pre_arrival");
+  assert.deepEqual({...calls[1].data},{entry_id:"test",expected_until:next});
+  assert.equal(calls.length,2);
+});
+
+test("Extension cap never shortens a custom service timer and allows cancellation",async()=>{
+  for(const minutes of [330,345,360,720]){
+    const {item,e,attrs,until,calls}=journey();
+    attrs.prearrival_started_at=new Date(Date.parse(until)-minutes*60000).toISOString();
+    assert.equal(item._canChangeTrip(e,"extend",until),minutes===330);
+    assert(item._canChangeTrip(e,"cancel",until));
+    if(minutes>330) {
+      assert.match(item.render(),/6 h limit/);
+      await item._tripAction(e,"extend",until);
+      assert.equal(calls.length,0);
+    }
+  }
+});
+
+test("Invalid or expired timers and disconnected clients cannot send trip actions",async()=>{
+  for(const patch of [
+    {prearrival_active:false},{prearrival_started_at:null},{prearrival_until:"invalid"},
+    {prearrival_until:new Date(Date.now()-1).toISOString()},{prearrival_started_at:new Date(Date.now()+7200000).toISOString()},
+  ]) {
+    const {item,e,calls,until}=journey(patch);
+    for(const action of ["extend","cancel","arbitrary"]) await item._tripAction(e,action,until);
+    assert.equal(calls.length,0);
+    assert.doesNotMatch(item.render(),/NaN|Invalid Date|Infinity/);
+  }
+  const {item,e,calls,until}=journey();
+  item.hass.connected=false;
+  await item._tripAction(e,"extend",until);
+  await item._tripAction(e,"cancel",until);
+  assert.equal(calls.length,0);
+  assert.match(item.render(), /Disconnected/);
+});
+
+test("Only a matching active HA entry can change a trip, including after a registry change",async()=>{
+  const {item,e,calls,attrs,until}=journey();
+  for(const entry of [null,"changed"]){
+    attrs.system_control.entry_id=entry;
+    await item._tripAction(e,"extend",until);
+    await item._tripAction(e,"cancel",until);
+  }
+  attrs.system_control.entry_id="test";
+  item.hass.entities[e.effective_mode].config_entry_id="different";
+  await item._tripAction(e,"cancel",until);
+  await item._tripAction(item._entities(),"extend",until);
+  assert.equal(calls.length,0);
+});
+
+test("System and fuel transitions prevent extension without disabling a guarded cancel",()=>{
+  for (const attrs of [{windows_open:true},{windows_restoring:true},{auto_fuel:{phase:"stopping"}},
+    {thermostat_feedback:{mode_disagreement:true}},{system_control:{entry_id:"test",pending:{mode:"heat"}}},
+    {system_control:{entry_id:"test",error:"timeout"}}]) {
+    const {item,e,until}=journey(attrs);
+    assert.equal(item._canChangeTrip(e,"extend",until),false);
+    assert(item._canChangeTrip(e,"cancel",until));
+  }
+});
+
+test("Heading Home settings use the active season, including a shared zero-duration guard",async()=>{
+  const {item,e,states,attrs,calls}=journey({prearrival_active:false,prearrival_until:null});
+  states[e.effective_mode].state="vacation";
+  assert.match(item.render(), /Heading home · 21.5° · 3 h/);
+  assert.match(item.render(), /This ends Vacation/);
+  attrs.hvac_mode="cool";
+  assert.match(item.render(), /Heading home · 23° · 3 h/);
+  assert.match(item.render(), /Pre-cool until arrival/);
+  states[e.prearrival_lead_minutes].state="0";
+  assert.match(item.render(), /Choose a duration/);
+  await item._headingHome(e);
+  assert.equal(calls.length,0);
+  assert.equal(item._duration(195),"3 h 15 min");
+  assert.equal(item._duration(60),"1 h");
+  assert.equal(item._duration(15),"15 min");
+});
+
+test("Heading Home settings reject invalid numbers, step mismatches, wrong roles and renames",async()=>{
+  const {item,e,calls,states}=journey();
+  for(const [role,value] of [["heat_prearrival","28.5"],["prearrival_target","8"],["heat_prearrival","NaN"],
+    ["prearrival_target","22.3"],["prearrival_lead_minutes","181"],["prearrival_lead_minutes","375"],
+    ["prearrival_lead_minutes",""],["prearrival_lead_minutes","Infinity"]]) {
+    await item._setHeatingTarget(e[role],{value},role);
+  }
+  await item._setHeatingTarget(e.heat_prearrival,{value:"23"},"prearrival_target");
+  assert.equal(calls.length,0);
+  await item._setHeatingTarget(e.prearrival_target,{value:"30"},"prearrival_target");
+  await item._setHeatingTarget(e.prearrival_lead_minutes,{value:"195"},"prearrival_lead_minutes");
+  assert.deepEqual(calls.map(c=>[c.domain,c.name,c.data.entity_id,c.data.value]),[
+    ["number","set_value",e.prearrival_target,30],["number","set_value",e.prearrival_lead_minutes,195],
+  ]);
+  states[e.prearrival_lead_minutes].attributes.climado_key="different";
+  await item._setHeatingTarget(e.prearrival_lead_minutes,{value:"120"},"prearrival_lead_minutes");
+  assert.equal(calls.length,2);
+});
+
+test("A trip service rejection leaves the observed timer in place and permits a retry",async()=>{
+  const {item,e,until,attrs}=journey();
+  item.hass.callService=async()=>{throw new Error("Trip no longer current")};
+  await item._tripAction(e,"extend",until);
+  const view=item.render();
+  assert.match(view,/Trip no longer current/);
+  assert(view.indexOf("Trip no longer current")<view.indexOf("<details"));
+  assert.equal(attrs.prearrival_until,until);
+  assert(item._canChangeTrip(e,"extend",until));
+});
+
+test("Lost trip confirmation times out visibly without automatically resending",async()=>{
+  const {item,e,until,calls}=journey();
+  await item._tripAction(e,"extend",until);
+  item._tripPending.sent-=31000;
+  assert.match(item.render(),/No confirmation for Heading Home/);
+  assert.equal(item._tripPending,null);
+  assert.equal(calls.length,1);
+});
+
+test("Trip results cover late arrivals for an hour and never infer arrival from the mode",()=>{
+  const {item}=journey();
+  for (const [reason,label] of [["expired","expired"],["arrived","Arrival detected"],["cancelled","cancelled"],["interrupted","ended"]]) {
+    const result={reason,at:new Date().toISOString()};
+    const message=item._tripResult(result,"sleep",21);
+    assert(message.includes(label));
+    assert.match(message,/Now Sleep · 21°/);
+    if(reason!=="arrived") assert.doesNotMatch(message,/Arrival detected/);
+    result.at=new Date(Date.now()-46*60000).toISOString();
+    assert.match(item._tripResult(result,"away",17),/Now Away/);
+    result.at=new Date(Date.now()-3600000).toISOString();
+    assert.equal(item._tripResult(result,"away",17),"");
+  }
+  assert.equal(item._tripResult(null,"home",21),"");
+});
+
+test("Toronto clock formatting uses HA's zone through daylight-saving gaps and folds",()=>{
+  const {item}=journey();
+  assert.match(item._fmt("2026-03-08T06:30:00Z"),/1:30/);
+  assert.match(item._fmt("2026-03-08T07:30:00Z"),/3:30/);
+  assert.equal(item._fmt("2026-11-01T05:30:00Z"),item._fmt("2026-11-01T06:30:00Z"));
+  assert.equal(item._fmt("not-a-date"),"—");
+});
+
+test("A stale or contradictory stage report never claims gas is running",()=>{
+  const {item,attrs}=journey({hvac_action:"heating",running_source:"gas",
+    system_control:{entry_id:"test",hvac_mode:"heat",heat_source:"gas",source_available:true},
+    thermostat_feedback:{source:"local",fresh:true,hvac_action:"idle"},
+    thermostat_updated_at:new Date().toISOString(),auto_fuel:{enabled:true}});
+  assert.match(item.render(),/Gas furnace selected · Automatic/);
+  assert.doesNotMatch(item.render(),/Gas furnace running/);
+  attrs.thermostat_feedback.hvac_action="heating";
+  attrs.thermostat_updated_at=new Date(Date.now()-650000).toISOString();
+  assert.doesNotMatch(item.render(),/Gas furnace running/);
+  attrs.thermostat_updated_at=new Date().toISOString();
+  assert.match(item.render(),/Gas furnace running/);
+  attrs.thermostat_feedback.fresh=false;
+  assert.doesNotMatch(item.render(),/Gas furnace running/);
+});
+
+test("Unavailable and stale observations never become a zero or a cached temperature",()=>{
+  const {item,e,attrs,states}=journey({main_temp:21.2,room_readings:{main:{status:"stale",entity_id:"sensor.room"}}});
+  assert.match(item.render(), /Stale reading/);
+  assert.doesNotMatch(item.render(),/21.2°/);
+  for (const temp of [false,true," ","unknown",null,"NaN",Infinity]) assert.equal(item._temp(temp),"—");
+  states[e.effective_mode].state="unavailable";
+  assert.doesNotMatch(item.render(),/class="target">21.5°/);
+  attrs.main_temp=null;
+  item._config.climate="climate.example";
+  const climate=states["climate.example"]={state:"heat",last_updated:new Date().toISOString(),
+    attributes:{temperature_unit:"°C",current_temperature:19.8}};
+  assert.equal(item._thermostatReading(item._entities(),null),19.8);
+  climate.attributes.temperature_unit="°F";
+  assert.equal(item._thermostatReading(item._entities(),null),null);
+  climate.attributes.temperature_unit="°C";
+  climate.last_updated=new Date(Date.now()-650000).toISOString();
+  assert.equal(item._thermostatReading(item._entities(),null),null);
+});
+
+test("The next price transition is independent of comfort and stays visible before the grid",()=>{
+  const {item,attrs,tier,states}=journey();
+  const rate=states[tier].attributes;
+  rate.electricity_price={status:"ready", per_kwh:0.146};
+  rate.next_rate_change={label:"On-peak",at:new Date(Date.now()+3600000).toISOString()};
+  attrs.next_transition={label:"Sleep",at:new Date(Date.now()+600000).toISOString()};
+  const view=item.render();
+  const summary=view.slice(view.indexOf('class="rate-settings"'),view.indexOf('class="section-body"'));
+  assert.match(summary,/14.6¢\/kWh/);
+  assert.match(summary,/On-peak at/);
+  assert.doesNotMatch(summary,/Sleep/);
+  states[tier].state="unavailable";
+  assert.doesNotMatch(item.render(),/14.6¢\/kWh|On-peak at/);
 });

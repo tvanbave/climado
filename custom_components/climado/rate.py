@@ -17,7 +17,7 @@ Heating profiles use zero offsets.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 
 from .schedule import instant, wall_time
@@ -64,6 +64,33 @@ class RatePlan:
         for start, tier in self.transitions(when, is_workday).items():
             if start > point and tier.rank > current.rank:
                 return tier, (start - point).total_seconds()
+        return None
+
+    def next_change(self, when: datetime, is_workday: bool, *, tou=False, workday_sensor=False):
+        """The next different tier, independent of sleep and pre-cooling.
+
+        A workday binary sensor only describes today. When tomorrow's
+        profiles disagree, report just what is known until midnight.
+        """
+        current = self.tier_at(when, is_workday).tier_id
+        point = instant(when)
+        for days in range(8):
+            day = when + timedelta(days=days)
+            plan = default_tou_plan(day) if days and tou else self
+            profiles = [is_workday] if not days else ([False, True] if workday_sensor else [day.weekday() < 5])
+            changes = [
+                next(((start, tier) for start, tier in plan.transitions(day, profile).items()
+                      if start > point and tier.tier_id != current), None)
+                for profile in profiles
+            ]
+            if not any(changes):
+                continue
+            if len(changes) > 1 and changes[0] != changes[1]:
+                if all(changes) and changes[0][0] == changes[1][0]:
+                    return {"at": changes[0][0].isoformat(), "label": "Rate change"}
+                return {"at": wall_time(day.date(), time.min, day.tzinfo).isoformat(), "label": "Schedule refresh"}
+            start, tier = changes[0]
+            return {"at": start.isoformat(), "label": tier.name, "tier_id": tier.tier_id}
         return None
 
 

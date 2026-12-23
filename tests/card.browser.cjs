@@ -42,6 +42,30 @@ async function render(page, zone, scheme) {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
     const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    // Stand in for HA's icon element. Optional local MDI paths also make
+    // screenshots useful when inspecting the actual glyphs on narrow cards.
+    const paths = {};
+    if (process.env.MDI_MODULE) {
+      const mdi = require(process.env.MDI_MODULE);
+      const src = fs.readFileSync(path.join(__dirname, "../custom_components/climado/frontend/climado-card.js"), "utf8");
+      for (const [name] of src.matchAll(/mdi:[a-z0-9-]+/g)) {
+        const key = name.replace(/[:-](\w)/g, (_, c) => c.toUpperCase());
+        paths[name] = mdi[key];
+      }
+    }
+    await page.addInitScript(paths => {
+      class Icon extends HTMLElement {
+        static get observedAttributes() { return ["icon"]; }
+        constructor() {
+          super();
+          this.attachShadow({mode:"open"}).innerHTML='<style>:host{width:var(--mdc-icon-size,24px);height:var(--mdc-icon-size,24px)}svg{width:100%;height:100%;fill:currentColor}</style><svg viewBox="0 0 24 24"><path/></svg>';
+        }
+        attributeChangedCallback(key,old,value) { this.icon=value; }
+        set icon(value) { this.shadowRoot.querySelector("path").setAttribute("d",paths[value] || ""); }
+      }
+      customElements.define("ha-icon",Icon);
+    },paths);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const external=[];
@@ -89,7 +113,10 @@ async function render(page, zone, scheme) {
       </script></body></html>` });
     });
     await page.goto('https://climado.test/');
-    await page.getByText('System off', {exact:true}).waitFor({timeout:45000});
+    await page.locator('.mode').filter({hasText:'System off'}).waitFor({timeout:45000});
+    assert.equal(await page.locator('details[open]').count(),0);
+    await page.locator('.equipment > summary').click();
+    await page.locator('.rate-settings > summary').click();
     await page.getByText('Heating targets', {exact:true}).click();
     await page.getByLabel('Heating Home target', {exact:true}).fill('20.5');
     await page.getByLabel('Heating Home target', {exact:true}).press('Tab');
@@ -249,7 +276,7 @@ async function render(page, zone, scheme) {
       assert(boxes.every(b=>b.left>=0 && b.right<=width && !b.overflow),JSON.stringify(boxes));
       const titleBox=await page.locator('.mode').boundingBox();
       const targetBox=await page.locator('.temps').boundingBox();
-      assert(titleBox.x+titleBox.width<=targetBox.x,'Title must not overlap target');
+      assert(titleBox.y+titleBox.height<=targetBox.y,'Title must not overlap target');
       const screenshot=path.join(os.tmpdir(),'climado-window-restoration-'+width+'.png');
       await page.screenshot({path:screenshot,fullPage:true});
       console.log('Window restoration layout passed: '+width+'px; '+screenshot);
@@ -271,7 +298,7 @@ async function render(page, zone, scheme) {
     assert.deepEqual(await page.evaluate(()=>window.calls),[['climado','set_fuel_automation',{entry_id:'test',enabled:true}]]);
     await page.evaluate(()=>window.report({fuel_control:'ulo',auto_fuel:{enabled:true,outdoor_c:3,reason:'Waiting for the heating cycle to finish'}}));
     assert.equal(await page.getByRole('button',{name:'Heating source Automatic',exact:true}).getAttribute('aria-pressed'),'true');
-    await page.getByText('Automatic · Gas furnace',{exact:true}).waitFor();
+    await page.getByText('Gas furnace selected · Automatic',{exact:true}).waitFor();
     for(const width of [320,390,1100]) {
       await page.setViewportSize({width,height:1100});
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -338,7 +365,7 @@ async function render(page, zone, scheme) {
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       const title=await page.locator('.mode').boundingBox();
       const target=await page.locator('.temps').boundingBox();
-      assert(title.x+title.width<=target.x,'Thermostat preset title overlaps target');
+      assert(title.y+title.height<=target.y,'Thermostat preset title overlaps target');
       await page.screenshot({path:path.join(os.tmpdir(),'climado-thermostat-preset-'+width+'.png'),fullPage:true});
       const overflow=await page.locator('.head,.mode,.reason,.temps').evaluateAll(nodes=>nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>({class:n.className,width:n.clientWidth,scroll:n.scrollWidth})));
       assert.deepEqual(overflow,[]);
@@ -355,9 +382,14 @@ async function render(page, zone, scheme) {
       },mode);
       const button=page.getByRole('button',{name:'Heading home',exact:true});
       const allowed=['away','vacation'].includes(mode);
-      assert.equal(await button.isEnabled(),allowed,mode);
-      assert.equal(await button.evaluate(n=>n.classList.contains('ghost')),mode!=='pre_arrival');
-      if(allowed) await button.click();
+      assert.equal(await button.count(), allowed ? 1 : 0, mode);
+      if(allowed) {
+        assert(await button.isEnabled());
+        await button.click();
+        assert(await button.isDisabled());
+        await page.evaluate(()=>window.report({prearrival_active:true}));
+        assert(await page.locator('.trip-active').isVisible());
+      }
     }
     assert.deepEqual(await page.evaluate(()=>window.calls),[
       ['button','press',{entity_id:'button.climado_heading_home'}],
@@ -430,6 +462,7 @@ async function render(page, zone, scheme) {
       }
     }
     const {windows,master}=await render(page,'control_room','TOU');
+    await page.locator('.equipment > summary').click();
     await page.locator('label.tgl').filter({hasText:'Climado control'}).locator('input').click();
     assert.deepEqual(await page.evaluate(()=>window.calls),[['switch','toggle',{entity_id:master}]]);
     await page.locator('label.tgl').filter({hasText:'Windows open'}).locator('input').click();
@@ -448,6 +481,25 @@ async function render(page, zone, scheme) {
       card.hass={...card.hass,states:{...card.hass.states,[tier]:{...old,attributes:attrs}}};
       await card.updateComplete;
     },tier);
+    await page.locator('.rate-settings > summary').click();
+    const hour=page.getByRole('button',{name:'Weekday 12:00, Mid-peak, change tier',exact:true});
+    for(const width of [320,390,1100]){
+      await page.setViewportSize({width,height:850});
+      assert.equal(await page.locator('.editable button.cell').count(),48);
+      const cells=await page.locator('.editable button.cell').evaluateAll(nodes=>nodes.map(n=>{
+        const r=n.getBoundingClientRect();
+        return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth;
+      }));
+      assert(cells.every(Boolean),'Every hour should be a touch target');
+      await page.locator('.rate-settings').screenshot({path:path.join(os.tmpdir(),'climado-hour-buttons-'+width+'.png')});
+    }
+    await hour.press('Enter');
+    assert(await page.getByRole('button',{name:'Weekday 12:00, On-peak, change tier'}).isVisible());
+    await page.locator('.rate-settings > summary').click();
+    assert(await page.getByText('Unsaved changes').isVisible());
+    await page.locator('.rate-settings > summary').click();
+    await page.getByRole('button',{name:'Reset',exact:true}).click();
+    assert(await hour.isVisible());
     await page.locator('.gwrap.editable').first().locator('.cell').nth(12).click();
     await page.getByRole('button',{name:'Save rate plan'}).click();
     const sent=await page.evaluate(()=>calls[0]);
@@ -477,6 +529,7 @@ async function render(page, zone, scheme) {
         await card.updateComplete;
         return roles;
       },fixture);
+      await page.locator('.equipment > summary').click();
       const power=page.locator('label.tgl').filter({hasText:'Climado control'}).locator('input');
       assert(await power.isChecked());
       await power.click();
@@ -521,9 +574,222 @@ async function render(page, zone, scheme) {
       }
       console.log('Verified 44 HA entities, renamed controls, target edit and rejected switch action.');
     }
+    if (process.argv[2]) await verifyJourneys(page,JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
     assert.deepEqual(external,[]);
     console.log('Verified offline cold load and TOU to ULO edit with the weekend preserved.');
     assert.deepEqual(errors,[]);
     console.log('Targets, source draft, explicit Heat request, observed state and Windows guards passed; no page errors.');
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
+// Reuse a real HA entity registry and report changes only when a fixture
+// explicitly acknowledges a command. No test dispatches equipment commands.
+async function verifyJourneys(page, fixture) {
+  await page.clock.setFixedTime(new Date("2026-12-23T17:56:00Z"));
+  await page.evaluate(async ({states,entities,roles}) => {
+    const c = window.card = document.createElement("climado-card");
+    const device = entities[roles.mode].device_id;
+    window.calls = [];
+    window.roles = roles;
+    c.setConfig({entity:roles.mode});
+    c.hass = {
+      states, entities, config:{time_zone:"America/Toronto"}, devices:{[device]:{name:"Climado Main floor"}},
+      services: {climado:{set_system_mode:{}, set_fuel_automation:{}, clear_pre_arrival:{}, extend_pre_arrival:{}}},
+      callService:async (...args) => window.calls.push(args),
+    };
+    window.publish = async (state, attrs={}, changes={}) => {
+      const states = {...c.hass.states};
+      const old = states[roles.effective_mode];
+      states[roles.effective_mode] = {...old, state, attributes:{...old.attributes,...attrs}};
+      for (const [name,value] of Object.entries(changes)) {
+        const id = roles[name];
+        states[id] = {...states[id],state:String(value)};
+      }
+      c.hass = {...c.hass,states};
+      await c.updateComplete;
+    };
+    document.body.replaceChildren(c);
+    const effective = states[roles.effective_mode].attributes;
+    Object.assign(states[roles.rate_tier].attributes, {
+      tier_id:"mid_peak", electricity_plan:"ULO", electricity_price:{status:"ready",per_kwh:0.146},
+      next_rate_change:{tier_id:"on_peak",label:"On-peak",at:"2026-12-23T21:00:00Z"},
+    });
+    await window.publish("away", {
+      hvac_mode:"heat", hvac_action:"idle", main_temp:18.2, bedroom_temp:18.5,
+      thermostat_target:17, applied_setpoint:17, desired_target:17, regulating:"main",
+      room_readings:{main:{status:"ready",entity_id:"sensor.main"},bedroom:{status:"ready",entity_id:"sensor.bedroom"}},
+      system_control:{...effective.system_control,source_available:true,heat_source:"gas"},
+      selected_source:"gas",running_source:"gas",auto_fuel:{enabled:true,reason:"Keeping current heating source"},
+      fuel_control:"ulo", thermostat_feedback:{source:"local",fresh:true,hvac_mode:"heat",hvac_action:"idle",reported_at:new Date().toISOString()},
+      next_transition:{at:"2026-12-23T21:00:00Z",label:"On-peak"},
+      auto_windows:{enabled:true,status:"monitoring"},
+    }, {resolved_target:17, mode:"auto", reason:"away", presence:"away", heat_prearrival:21.5,
+      prearrival_target:23, prearrival_lead_minutes:"180.0", rate_tier:"Mid-peak"});
+  }, fixture);
+  const roles=fixture.roles;
+  const entry=fixture.states[roles.effective_mode].attributes.system_control.entry_id;
+  const calls=()=>page.evaluate(()=>window.calls);
+  const button=name=>page.getByRole("button",{name,exact:true});
+  const body=()=>page.locator("ha-card").innerText();
+  const show=async (name, schemes=["light","dark"]) => {
+    for (const scheme of schemes) {
+      await page.evaluate(s=>{
+        document.body.style.cssText=s==="dark"
+          ? "color-scheme:dark;background:#121212;--primary-text-color:#f3f5f6;--secondary-text-color:#b7c3c9;--card-background-color:#202223;--divider-color:#42484c;--primary-color:#61d0ed"
+          : "color-scheme:light;background:#f0f2f3;--primary-text-color:#202529;--secondary-text-color:#536067;--card-background-color:white;--divider-color:#dbe1e4;--primary-color:#007a98";
+      },scheme);
+      for (const width of [320,390,1100]) {
+        await page.setViewportSize({width,height:850});
+        const problems=await page.locator("ha-card").evaluate(card=>{
+          const nodes=[card,...card.querySelectorAll("button,summary,select,.head,.measures,.activity,.equipment-status,.room,.trip,.trip-head,.rate-summary,.trip-inputs,.tlabel,.target,.notice,.warning,.system-error")];
+          return nodes.filter(el=>{
+            const r=el.getBoundingClientRect();
+            return r.width && (r.left<0 || r.right>window.innerWidth+1 || el.scrollWidth>el.clientWidth+1
+              || (el.matches("button,summary,select") && r.height<44));
+          }).map(el=>[el.className,el.textContent.trim().slice(0,50),el.scrollWidth,el.clientWidth,el.getBoundingClientRect().height]);
+        });
+        assert.deepEqual(problems,[],name+" "+width+" "+JSON.stringify(problems));
+        const pair=await page.locator(".measures .rval,.measures .target").evaluateAll(nodes=>nodes.map(n=>[getComputedStyle(n).fontSize,n.getBoundingClientRect().y]));
+        assert.equal(pair.length,2);
+        assert.deepEqual(pair[0],pair[1],name+" temperature balance");
+        await page.locator("ha-card").screenshot({path:path.join(os.tmpdir(),"climado-"+name+"-"+scheme+"-"+width+".png")});
+      }
+    }
+    console.log("Verified "+name+" layouts with all disclosures "+(await page.locator("details[open]").count()?"expanded as requested":"closed"));
+  };
+  assert.equal(await page.locator("details[open]").count(),0);
+  assert.equal(await page.locator(".equipment-status").count(),1);
+  assert.match(await body(),/Gas furnace selected · Automatic/);
+  assert.match(await body(),/Idle/);
+  assert.doesNotMatch(await body(),/Gas furnace running|Energy only|System mode/);
+  assert.match(await body(),/14.6¢\/kWh/);
+  assert.match(await body(),/On-peak at 4:00 PM/);
+  assert.match(await body(),/Heading home · 21.5° · 3 h/);
+  assert.match(await body(),/until arrival or 3:56 PM/);
+  await show("away");
+  await button("Heading home").dblclick();
+  assert.deepEqual(await calls(),[["button","press",{entity_id:roles.prearrival}]]);
+  assert(await button("Heading home").isDisabled());
+  const start="2026-12-23T15:56:00+00:00", until="2026-12-23T18:56:00+00:00";
+  await page.evaluate(async ({start,until})=>{
+    await window.publish("pre_arrival",{
+      prearrival_started_at:start,prearrival_until:until,prearrival_active:true,prearrival_target:21.5,
+      prearrival_away_target:17,main_temp:21.2,bedroom_temp:20.6,thermostat_target:21.5,applied_setpoint:21.5,desired_target:21.5,
+      hvac_action:"heating",thermostat_feedback:{fresh:true,hvac_mode:"heat",hvac_action:"heating",source:"local"},
+      thermostat_updated_at:null,
+    },{resolved_target:21.5,reason:"pre_arrival_heat"});
+  },{start,until});
+  assert.equal(await page.locator(".countdown").textContent(),"1 h left");
+  assert.match(await body(),/If still away at 1:56 PM, the target returns to 17°/);
+  assert.match(await body(),/Heating/);
+  assert.doesNotMatch(await body(),/Gas furnace running/);
+  assert(Math.abs(await page.locator("progress").evaluate(el=>el.value)-200/3)<0.01);
+  await show("heading-home");
+  await page.locator(".trip-settings summary").click();
+  const heat=page.getByLabel("Heating target for future trips");
+  const cool=page.getByLabel("Cooling target for future trips");
+  const duration=page.getByLabel("Duration for future trips");
+  assert.equal(await heat.inputValue(),"21.5");
+  assert.equal(await cool.inputValue(),"23");
+  assert.equal(await duration.inputValue(),"180");
+  assert.match(await body(),/Changes apply to the next trip/);
+  await show("trip-settings");
+  await duration.selectOption("120");
+  assert.equal(await duration.inputValue(),"180","Wait for HA readback");
+  await page.evaluate(()=>window.publish("pre_arrival",{}, {prearrival_lead_minutes:"120.0"}));
+  assert.equal(await duration.inputValue(),"120");
+  await heat.selectOption("22");
+  await page.evaluate(()=>window.publish("pre_arrival",{}, {heat_prearrival:"22.0"}));
+  assert.equal(await heat.inputValue(),"22");
+  await cool.selectOption("24");
+  await page.evaluate(()=>window.publish("pre_arrival",{}, {prearrival_target:"24.0"}));
+  assert.equal(await cool.inputValue(),"24");
+  assert.deepEqual((await calls()).slice(1), [
+    ["number","set_value",{entity_id:roles.prearrival_lead_minutes,value:120}],
+    ["number","set_value",{entity_id:roles.heat_prearrival,value:22}],
+    ["number","set_value",{entity_id:roles.prearrival_target,value:24}],
+  ]);
+  assert.equal(await page.locator(".target").textContent(),"21.5°");
+  assert.equal(await page.locator(".countdown").textContent(),"1 h left");
+  await page.locator(".trip-settings summary").click();
+  await button("+30 min").dblclick();
+  assert(await button("+30 min").isDisabled());
+  assert(await button("End preheat").isDisabled());
+  assert.equal(await page.locator(".countdown").textContent(),"1 h left","No optimistic time change");
+  assert.deepEqual((await calls()).slice(4), [
+    ["climado","extend_pre_arrival",{entry_id:entry,expected_until:until}],
+  ]);
+  const later="2026-12-23T19:26:00+00:00";
+  await page.evaluate(end=>window.publish("pre_arrival",{prearrival_until:end}),later);
+  assert.equal(await page.locator(".countdown").textContent(),"1 h 30 min left");
+  assert(Math.abs(await page.locator("progress").evaluate(el=>el.value)-120/2.1)<0.01);
+  await button("End preheat").click();
+  assert.deepEqual((await calls()).slice(5),[
+    ["climado","clear_pre_arrival",{entry_id:entry,expected_until:later}],
+  ]);
+  await page.evaluate(()=>window.publish("away",{
+    prearrival_active:false,prearrival_until:null,prearrival_started_at:null,
+    prearrival_result:{reason:"cancelled",at:new Date().toISOString()},
+  },{resolved_target:17,reason:"away"}));
+  assert.match(await body(),/Heading Home cancelled/);
+  assert.match(await body(),/Heading home · 22° · 2 h/);
+  assert.equal(await page.locator(".end-trip").count(),0);
+  assert.equal((await calls()).length,6);
+  await page.evaluate(()=>window.publish("pre_arrival",{
+    prearrival_active:true,prearrival_started_at:"2026-12-23T15:56:00Z",prearrival_until:"2026-12-23T21:56:00Z",
+    hvac_mode:"cool", hvac_action:"cooling", prearrival_target:24,prearrival_away_target:28,
+    thermostat_target:24,applied_setpoint:24,desired_target:24,auto_fuel:{enabled:false},
+    thermostat_feedback:{fresh:true,hvac_mode:"cool",hvac_action:"cooling",source:"local"},
+    system_control:{...card.hass.states[roles.effective_mode].attributes.system_control,hvac_mode:"cool",heat_source:null},
+    main_temp:25.2,bedroom_temp:25.6,
+  },{resolved_target:24,reason:"pre_arrival"}));
+  assert(await button("6 h limit").isDisabled());
+  assert(await button("End pre-cool").isEnabled());
+  await show("pre-cool",["light"]);
+  await page.evaluate(()=>window.publish("pre_arrival",{prearrival_until:"2026-12-23T17:55:59Z"}));
+  assert(await button("+30 min").isDisabled());
+  assert(await button("End pre-cool").isDisabled());
+  assert.match(await body(),/Time is up/);
+  await page.evaluate(()=>window.publish("away",{
+    prearrival_active:false,prearrival_started_at:null,prearrival_until:null,
+    prearrival_result:{reason:"expired",at:new Date().toISOString()},
+    hvac_mode:"heat",hvac_action:"idle",thermostat_target:17,applied_setpoint:17,desired_target:17,
+    thermostat_feedback:{fresh:true,hvac_mode:"heat",hvac_action:"idle",source:"local"},
+    system_control:{...card.hass.states[roles.effective_mode].attributes.system_control,hvac_mode:"heat",heat_source:"gas"},
+    main_temp:20.7,bedroom_temp:20.1, auto_fuel:{enabled:true,reason:"Keeping current heating source"},
+  },{resolved_target:17,reason:"away",prearrival_lead_minutes:"180.0",heat_prearrival:21.5}));
+  assert.match(await body(),/Heading Home expired/);
+  assert.match(await body(),/Now Away · 17°/);
+  await show("expired",["light"]);
+  await page.evaluate(()=>window.publish("home",{
+    prearrival_result:{reason:"arrived",at:new Date().toISOString()},
+    thermostat_target:21.5,applied_setpoint:21.5,desired_target:21.5, main_temp:21.2,
+  },{resolved_target:21.5,reason:"home/tier:mid_peak",presence:"occupied",heat_home:21.5}));
+  assert.match(await body(),/Arrival detected/);
+  assert.match(await body(),/Now Home · 21.5°/);
+  assert.equal(await page.locator(".start-trip").count(),0);
+  await show("arrived",["dark"]);
+  await page.evaluate(()=>window.publish("home",{prearrival_result:null}));
+  await show("home");
+  await page.evaluate(()=>window.publish("home",{
+    command_error:"Thermostat request failed",command_pending:true,heating_alerts:{issues:[{message:"Check indoor temperature"}]},
+    room_readings:{main:{entity_id:"sensor.main",status:"stale"},bedroom:{entity_id:"sensor.bedroom",status:"ready"}},
+    auto_windows:{enabled:true,status:"sensor_unavailable"},thermostat_feedback:{source:"cloud",fresh:false,local_status:"unavailable_or_stale"},
+    auto_fuel:{enabled:false,error:"Automatic needs attention",recovery_ready:false},
+    system_control:{...card.hass.states[roles.effective_mode].attributes.system_control,error:"Mode not confirmed",can_stop:true},
+  }));
+  const alerts=await body();
+  for (const word of ["Thermostat request failed","Check indoor temperature","contact unavailable","Mode not confirmed",
+    "Stale reading","Automatic needs attention","Local feedback unavailable or stale","Turn system off"]) assert(alerts.includes(word),word);
+  assert.equal(await page.locator(".measures .rval").textContent(),"—");
+  assert.equal(await page.locator("details[open]").count(),0);
+  await show("alerts",["light"]);
+  assert.equal((await calls()).length,6);
+  await page.locator(".equipment summary").first().click();
+  await page.locator(".equipment summary").first().click();
+  assert(await page.getByText("Mode not confirmed",{exact:true}).isVisible());
+  assert(await button("Turn system off").isEnabled());
+  await button("Turn system off").click();
+  assert.deepEqual((await calls()).slice(6),[["climado","set_system_mode",{entry_id:entry,hvac_mode:"off"}]]);
+  console.log("Verified season controls, readbacks, guarded extension, cancellation, expiry, arrival and persistent warnings.");
+}

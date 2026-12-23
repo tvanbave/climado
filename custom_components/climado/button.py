@@ -57,6 +57,6 @@ class ClimadoClearButton(_BaseButton):
         super().__init__(coordinator, entry, "resume")
 
     async def async_press(self) -> None:
-        self.coordinator.clear_prearrival()
+        self.coordinator.clear_prearrival("cancelled")
         self.coordinator.clear_manual_hold()
         await self.coordinator.async_request_refresh()

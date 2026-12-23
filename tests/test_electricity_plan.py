@@ -153,3 +153,47 @@ def test_ontario_hour_profiles_and_dated_prices():
                 assert (
                     electricity_price("TOU", expected, at)["per_kwh"] == expected_price
                 )
+
+
+@pytest.mark.parametrize("stamp,tou,tier,expected", [
+    ("2026-12-23T15:59", False, "on_peak", "2026-12-23T16:00"),
+    ("2026-12-23T16:00", False, "mid_peak", "2026-12-23T21:00"),
+    ("2026-12-25T23:15", False, "off_peak", "2026-12-26T07:00"),
+    ("2026-12-27T23:15", False, "mid_peak", "2026-12-28T07:00"),
+    ("2026-10-30T20:00", True, "on_peak", "2026-11-02T07:00"),
+    ("2026-04-30T20:00", True, "mid_peak", "2026-05-01T07:00"),
+    ("2026-03-07T23:55", False, "off_peak", "2026-03-08T07:00"),
+    ("2026-10-31T23:55", False, "off_peak", "2026-11-01T07:00"),
+])
+async def test_card_next_rate_is_a_real_tier_change_across_nights_and_weekends(engine, stamp, tou, tier, expected):
+    e = engine
+    e.clock.set(stamp)
+    e.entry.options["electricity_plan"] = "TOU" if tou else "ULO"
+    e.c.enabled = False
+    change = (await e.c._async_update_data())["next_rate_change"]
+    assert change["tier_id"] == tier
+    assert datetime.fromisoformat(change["at"]) == datetime.fromisoformat(expected).replace(tzinfo=ZONE)
+
+
+async def test_next_rate_respects_external_workday_and_unpredictable_holidays(engine):
+    e = engine
+    e.clock.set("2026-12-23T23:10:00")
+    e.entry.options["workday_sensor"] = "binary_sensor.workday"
+    e.hass.states.async_set("binary_sensor.workday", "on")
+    assert (await e.c._async_update_data())["next_rate_change"] == {
+        "label": "Rate change", "at": "2026-12-24T12:00:00+00:00",
+    }
+    e.entry.options["electricity_plan"] = "TOU"
+    assert (await e.c._async_update_data())["next_rate_change"] == {
+        "label": "Schedule refresh", "at": "2026-12-24T05:00:00+00:00",
+    }
+
+
+async def test_custom_plan_skips_adjacent_equal_blocks_and_handles_flat_rates(engine):
+    e = engine
+    e.clock.set("2026-12-23T06:00:00")
+    profile = [[0, 7, "off_peak"], [7, 17, "off_peak"], [17, 24, "on_peak"]]
+    e.entry.options["rate_plan"] = {"weekday": profile, "weekend": profile}
+    assert (await e.c._async_update_data())["next_rate_change"]["at"] == "2026-12-23T22:00:00+00:00"
+    profile[-1][-1] = "off_peak"
+    assert (await e.c._async_update_data())["next_rate_change"] is None

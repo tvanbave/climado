@@ -25,6 +25,7 @@ from datetime import datetime, time, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_state_change_event,
@@ -139,6 +140,9 @@ _UNAVAILABLE = ("unknown", "unavailable", "", None)
 # immediately arms external-change detection.
 _MANUAL_GRACE = timedelta(minutes=5)
 _RETRY_DELAY = timedelta(minutes=1)
+_TRIP_RESULT_TTL = timedelta(hours=1)
+_TRIP_EXTENSION = timedelta(minutes=30)
+_TRIP_LIMIT = timedelta(hours=6)
 
 
 def _parse_time(value) -> time:
@@ -165,8 +169,10 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         self.manual_mode_until: datetime | None = None
         # Tunables owned by the number/time entities; seeded from options.
         self.tunables: dict[str, object] = {}
+        self._prearrival_started_at: datetime | None = None
         self._prearrival_until: datetime | None = None
         self._prearrival_target: float | None = None
+        self._prearrival_result: tuple[str, datetime] | None = None
         self._absence_since: datetime | None = None
         self._occupied: bool | None = None
         self._night_window_start: datetime | None = None
@@ -498,6 +504,8 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 if expiry > utc_now:
                     candidates.append(expiry)
         deadlines = [self._prearrival_until, self._manual_hold_until, self._retry_at, self._release_retry_at, self.windows.retry_at, self.window_contacts.deadline]
+        if self._prearrival_result:
+            deadlines.append(self._prearrival_result[1] + _TRIP_RESULT_TTL)
         if self._absence_since is not None:
             deadlines.append(self._absence_since + timedelta(minutes=int(self.tune(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY))))
         for deadline in deadlines:
@@ -520,8 +528,9 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         """Return from an away hold and begin explicit pre-arrival comfort."""
         async with self._evaluation_lock:
             mode = (self.data or {}).get("mode")
-            if (mode not in (MODE_AWAY, MODE_VACATION)
+            if (self.closed or mode not in (MODE_AWAY, MODE_VACATION)
                     or self.manual_mode not in (MODE_AUTO, MODE_AWAY, MODE_VACATION)
+                    or int(self.tune(CONF_PREARRIVAL_LEAD, DEFAULT_PREARRIVAL_LEAD)) <= 0
                     or self.system.pending or self.auto_fuel.phase or self._prearrival_active()):
                 return False
             if not self.start_prearrival(force=True):
@@ -555,16 +564,63 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 raise ValueError("Pre-arrival threshold must be finite")
             if current is None or not math.isfinite(current) or (current >= float(threshold) if heating else current <= float(threshold)):
                 return False
-        self._prearrival_until = dt_util.utcnow() + timedelta(minutes=lead)
+        self._prearrival_started_at = dt_util.utcnow()
+        self._prearrival_until = self._prearrival_started_at + timedelta(minutes=lead)
         self._prearrival_target = tgt
+        self._prearrival_result = None
         return True
 
-    def clear_prearrival(self) -> None:
+    def check_prearrival(self, expected_until: str) -> None:
+        """Reject a stale card or duplicate tap under the evaluation lock."""
+        if (self.closed or not self._prearrival_active() or self._prearrival_started_at is None
+                or self._prearrival_until.isoformat() != expected_until):
+            raise ServiceValidationError("Heading Home has changed or ended. Check the current trip.")
+
+    async def async_extend_prearrival(self, expected_until: str) -> None:
+        """Extend the observed trip without resetting its target, start or any holds."""
+        async with self._evaluation_lock:
+            self.check_prearrival(expected_until)
+            if (not self.enabled or self.vacation or self.manual_mode != MODE_AUTO
+                    or (self.data or {}).get("mode") != MODE_PREARRIVAL
+                    or self.windows.busy or self.auto_fuel.phase or self.system.error or self._control_blocked()
+                    or self._is_occupied() is not False or self._hvac_context != self._fuel_context()):
+                raise ServiceValidationError("Heading Home cannot be extended in the current state")
+            deadline = self._prearrival_until + _TRIP_EXTENSION
+            if deadline > self._prearrival_started_at + _TRIP_LIMIT:
+                raise ServiceValidationError("Heading Home can only be extended up to six hours")
+            self._prearrival_until = deadline
+        await self.async_request_refresh()
+
+    def clear_prearrival(self, reason: str = "interrupted") -> None:
+        if self._prearrival_until:
+            now = dt_util.utcnow()
+            self._prearrival_result = (
+                ("expired", self._prearrival_until) if now >= self._prearrival_until else (reason, now)
+            )
+        self._prearrival_started_at = None
         self._prearrival_until = None
         self._prearrival_target = None
 
     def _prearrival_active(self) -> bool:
         return self._prearrival_until is not None and dt_util.utcnow() < self._prearrival_until
+
+    def _prearrival_details(self) -> dict:
+        """Ephemeral trip data. Never restore a running timer across a restart."""
+        started, until = self._prearrival_started_at, self._prearrival_until
+        result = None
+        if self._prearrival_result:
+            reason, at = self._prearrival_result
+            if dt_util.utcnow() < at + _TRIP_RESULT_TTL:
+                result = {"reason": reason, "at": at.isoformat()}
+            else:
+                self._prearrival_result = None
+        return {
+            "prearrival_active": self._prearrival_active(),
+            "prearrival_started_at": started.isoformat() if started else None,
+            "prearrival_until": until.isoformat() if until else None,
+            "prearrival_target": self._prearrival_target,
+            "prearrival_result": result,
+        }
 
     # ---- helpers ----
     def _has_presence_sources(self):
@@ -960,7 +1016,6 @@ class ClimadoCoordinator(DataUpdateCoordinator):
                 self._publish_observation()
 
     async def async_set_electricity_plan(self, plan):
-        from homeassistant.exceptions import ServiceValidationError
 
         if plan not in ("ULO", "TOU"):
             raise ServiceValidationError("Choose ULO or TOU")
@@ -998,11 +1053,16 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             try:
                 data = await self._evaluate()
                 now = dt_util.now()
-                tier = self._plan().tier_at(now, self._is_workday())
+                plan = self._plan()
+                workday = self._is_workday()
+                tier = plan.tier_at(now, workday)
                 scheme = self.opt(CONF_ELECTRICITY_PLAN, "ULO")
                 data.update(electricity_plan=scheme,
                             electricity_price=electricity_price(scheme, tier.tier_id, now),
-                            tier=tier.name, tier_id=tier.tier_id, rate_plan=plan_to_dict(self._plan()))
+                            next_rate_change=plan.next_change(
+                                now, workday, tou=scheme == "TOU", workday_sensor=bool(self.opt(CONF_WORKDAY_SENSOR))
+                            ),
+                            tier=tier.name, tier_id=tier.tier_id, rate_plan=plan_to_dict(plan))
                 data["heat_advisory"] = heat_advisory(
                     self.hass, self.opt(CONF_HEAT_COST, {}), self.opt(CONF_OUTDOOR_TEMP_SENSOR), tier.tier_id, now,
                 )
@@ -1081,7 +1141,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             self._night_away_allowed = False
 
         if self._prearrival_until and (not self._prearrival_active() or occupied):
-            self.clear_prearrival()
+            self.clear_prearrival("arrived" if self._is_occupied() is True else "interrupted")
 
         if self.native_vacation():
             # This is a thermostat event, independent of our Vacation switch.
@@ -1243,6 +1303,18 @@ class ClimadoCoordinator(DataUpdateCoordinator):
         )
         state["desired_target"] = desired
         state["target_limited"] = desired is not None and target is not None and target != desired
+        if mode == MODE_PREARRIVAL and self._prearrival_until and self._absence_since and (
+            forced is None and self._is_occupied() is False
+        ):
+            # Predict Away only if the same absence would satisfy both the
+            # away delay and the overnight latch at expiry. The actual
+            # evaluation still uses live conditions and thermostat limits.
+            end = self._prearrival_until.astimezone(now.tzinfo)
+            window = night_window_start(end, night_start, night_end)
+            away_at = self._absence_since + timedelta(minutes=int(self.tune(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY)))
+            if (away_at <= (window or self._prearrival_until)
+                    and (window is None or window != self._night_window_start or self._night_away_allowed)):
+                state["prearrival_away_target"] = self._bounded_target(away_temp, preview=True)
         state["is_workday"] = is_workday
         state["rate_profile"] = "weekday" if is_workday else "weekend"
         state["hvac_action"] = self._climate_attr("hvac_action")
@@ -1270,7 +1342,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             return None
         return target if math.isfinite(target) else None
 
-    def _bounded_target(self, target):
+    def _bounded_target(self, target, *, preview=False):
         attrs = self.feedback.cloud().attributes
         try:
             limits = (attrs.get("min_temp"), attrs.get("max_temp"), attrs.get("target_temp_step"))
@@ -1284,7 +1356,8 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             return min(dmax, max(dmin, round(value / step) * step))
         except (TypeError, ValueError, OverflowError):
             # Preserve any earlier in-flight request and its attempt budget.
-            self._command_error = "Invalid thermostat target or limits"
+            if not preview:
+                self._command_error = "Invalid thermostat target or limits"
             return None
 
     async def _apply(self, value, *, protect_cycle=False):
@@ -1380,10 +1453,7 @@ class ClimadoCoordinator(DataUpdateCoordinator):
             "manual_mode_until": self.manual_mode_until.isoformat()
             if self.manual_mode_until
             else None,
-            "prearrival_active": self._prearrival_active(),
-            "prearrival_until": self._prearrival_until.isoformat()
-            if self._prearrival_until
-            else None,
+            **self._prearrival_details(),
             "manual_hold_active": self._manual_hold_until is not None,
             "manual_hold_until": self._manual_hold_until.isoformat()
             if self._manual_hold_until

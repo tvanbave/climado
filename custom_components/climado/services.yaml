@@ -81,6 +81,25 @@ start_pre_arrival:
       selector:
         boolean:
 
+extend_pre_arrival:
+  name: Extend Heading Home
+  description: >-
+    Add 30 minutes to the current trip, up to six hours from its start.
+    The target and the saved settings stay unchanged.
+  fields:
+    entry_id:
+      name: Climado entry
+      required: true
+      selector:
+        config_entry:
+          integration: climado
+    expected_until:
+      name: Current trip deadline
+      required: true
+      description: Exact prearrival_until attribute from this zone's effective mode sensor.
+      selector:
+        text:
+
 clear_pre_arrival:
   name: Clear pre-arrival
   description: Cancel active pre-arrival heating or cooling and recompute immediately.
@@ -91,6 +110,11 @@ clear_pre_arrival:
       selector:
         config_entry:
           integration: climado
+    expected_until:
+      name: Current trip deadline
+      description: If supplied, cancel only the trip matching this prearrival_until value.
+      selector:
+        text:
 
 set_rate_plan:
   name: Set rate plan

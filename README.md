@@ -4,9 +4,9 @@ Presence‑aware, rate‑aware climate control for Home Assistant — an Alarmo�
 custom integration that mimics how Nest/ecobee handle Home/Away and temperature
 setting, with everything configurable from the UI (no YAML).
 
-> **v0.4.0b13 prerelease.** One thermostat per zone. Heating targets and
+> **v0.4.0b14 prerelease.** One thermostat per zone. Heating targets and
 > provisional automatic fuel selection are separate opt-ins. Read the
-> [upgrade and recovery guide](docs/releases/0.4.0b13.md) before installation.
+> [upgrade and recovery guide](docs/releases/0.4.0b14.md) before installation.
 > Enabled controls can act on the first evaluation after a restart.
 
 ## What it does
@@ -126,8 +126,9 @@ zone. With multiple zones, missing or invalid targets fail before any change.
 | Action | Parameters and behavior |
 | --- | --- |
 | `climado.start_pre_arrival` | Optional `lead_minutes`, `target`, `force` and a seasonal threshold. Use `only_if_above` for cooling or `only_if_below` for heating. |
-| `climado.clear_pre_arrival` | Clears the selected zone's pre-arrival timer. |
+| `climado.clear_pre_arrival` | Cancels pre-arrival for one zone. Supply `expected_until` to reject a stale cancellation. Other holds stay in place. |
 | `climado.set_rate_plan` | Send `plan` with `weekday` and `weekend` arrays of `[start, end, tier]`. Whole hours must cover 0–24 without gaps or overlaps. ULO only. Send the original `expected_plan` to reject concurrent changes. |
+| `climado.extend_pre_arrival` | Requires `entry_id` and `expected_until`, the exact `prearrival_until` attribute on the effective mode sensor. Adds 30 minutes to that active trip, up to six hours from its original start. |
 | `climado.set_system_mode` | Requires `entry_id` and `hvac_mode`. Supply `heat_source` only for Heat. |
 | `climado.set_fuel_automation` | Requires `entry_id` and `enabled`. Cancelling a handoff can leave Heat off. |
 | `climado.recover_fuel_automation` | Requires `entry_id`. Checks fresh Heat, fuel, outdoor and configured local reports before restoring Automatic. This action sends no equipment or setpoint command. |
@@ -137,10 +138,16 @@ Home 23.5 · Away 28 · Away delay 45 min · Night 23:00–07:00 · On‑peak co
 Pre‑cool lead 90 min / depth 2.0 → 21.5 pre‑cool / 25.5 on‑peak coast on the ULO layout.
 
 ## Lovelace card — `climado-card`
-An Alarmo-style card: effective mode + reason, target vs. current temp, rate-tier
-and presence chips, mode buttons (auto/home/away/sleep/vacation), enable +
-vacation toggles, a **Heading home** pre-cool button, and a **TOU-style colored
-rate timeline** that automatically shows weekday or weekend/holiday rates.
+The card shows the current temperature and target side by side. Check the
+activity indicator to see whether the system is running. The adjacent label
+shows the selected heating source and whether selection is automatic. Local
+heating feedback alone cannot identify which fuel is running.
+
+Choose **Auto**, **Home**, **Away**, **Sleep** or **Vacation** directly. Expand
+**System & equipment** for system mode, source selection, windows, Climado
+control, presence and equipment details. Use **Heating targets** for Home,
+Sleep, Away and Vacation. Warnings, failed commands and stale readings stay
+visible when these sections are closed.
 
 The integration registers the card and serves its bundled Lit module locally.
 There is no external JavaScript download or manual Lovelace resource to add.
@@ -154,8 +161,40 @@ climate: climate.main_floor              # optional, shows current room temp
 ```
 (If "Custom element doesn't exist" shows right after updating, hard-refresh the browser.)
 
+### Heading Home
+
+While Away or on a Climado Vacation, check the seasonal target and duration
+on **Heading home** before pressing it. Starting a trip clears the Climado
+Away or Vacation override and returns control to Auto. If the home is already
+occupied, or no presence sources are configured, Auto resumes immediately.
+Equipment and thermostat safeguards still apply.
+
+The timer uses the start and deadline reported by Home Assistant. The card
+shows elapsed progress, time remaining and the end time in HA's time zone.
+If continued absence would qualify for Away, the card also shows its target.
+Arrival ends the trip early. At expiry, Climado evaluates the current schedule,
+occupancy and overrides. A recent arrival, cancellation, interruption or expiry
+remains visible for one hour or until another trip starts.
+
+- **+30 min** extends this trip. It keeps the original target and adds to the
+  deadline, up to six hours total. Two cards acting on the same deadline can
+  extend it only once. Existing service calls can still start longer trips.
+- **End preheat** or **End pre-cool** cancels the timer without clearing an
+  independent manual hold. **Resume** also clears a respected manual hold.
+- Expand **Heading Home settings** to change the heating target, cooling target
+  or shared duration for future trips. A duration of zero disables the button.
+  An active timer and its recent result are temporary and clear on restart.
+
+### Rate schedule
+
+The current electricity price, tier and next change are visible with the
+schedule closed. Expand the rate row for the timeline and plan selector.
+When tomorrow's holiday status is unknown, the card shows the next known
+change time or the time when the schedule will be refreshed.
+
 For advanced custom schedules, enable `rate_editor: true`. The editor opens only
-on a confirmed ULO schedule. Tap hours to change tiers, then **Save rate plan**.
+on a confirmed ULO schedule. Tap an hour or focus it and press Enter or Space to
+cycle through tiers, then choose **Save rate plan**.
 If another editor changes the source plan, **Reset** loads the latest schedule.
 Edits made during a save remain unsaved. The TOU preset is read-only.
 

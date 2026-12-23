@@ -1,7 +1,5 @@
 /**
- * Climado Card (M3 draft)
- * Alarmo-style control surface + TOU/ULO colored rate grid for the Climado
- * integration.
+ * Climado Card. All climate decisions and deadlines belong to Home Assistant.
  *
  * The card loads its bundled Lit module from the same Home Assistant path.
  * Keep both JavaScript files together when installing manually.
@@ -51,6 +49,11 @@ const DEFAULT_PLAN = {
 
 // The Home Assistant entity ID is editable and can contain the zone name.
 // Legacy matching is limited to complete role suffixes on the same device.
+const NUMBER_LIMITS = {
+  heat_home: [10, 28, 0.5], heat_sleep: [10, 28, 0.5], heat_away: [10, 28, 0.5],
+  heat_vacation: [10, 28, 0.5], heat_prearrival: [10, 28, 0.5],
+  prearrival_target: [10, 30, 0.5], prearrival_lead_minutes: [0, 360, 15],
+};
 const ROLES = [
   ["select", "mode", "mode", /_mode$/],
   ["select", "electricity_plan", "electricity_plan", /_electricity_plan$/],
@@ -66,14 +69,14 @@ const ROLES = [
   ["switch", "heat_sleep_enabled", "heat_sleep_enabled"],
   ["button", "prearrival", "prearrival", /_heading_home(?:_pre_cool)?$/],
   ["button", "resume", "resume", /_resume(?:_clear_overrides)?$/],
-  ...["heat_home", "heat_sleep", "heat_away", "heat_vacation", "heat_prearrival"].map(key => ["number", key, key]),
+  ...Object.keys(NUMBER_LIMITS).map(key => ["number", key, key]),
 ];
 
 const MODES = ["auto", "home", "away", "sleep", "vacation"];
 const MODE_ICON = {
   auto: "mdi:circle-slice-8",
   home: "mdi:home",
-  away: "mdi:weather-night",
+  away: "mdi:home-export-outline",
   sleep: "mdi:bed",
   vacation: "mdi:bag-suitcase",
 };
@@ -111,14 +114,14 @@ function cleanValue(value) {
 
 function numericValue(value) {
   const clean = cleanValue(value);
-  if (clean === null) return null;
+  if (typeof clean !== "number" && (typeof clean !== "string" || !clean.trim())) return null;
   const num = Number(clean);
   return Number.isFinite(num) ? num : null;
 }
 
 class ClimadoCard extends LitElement {
   static get properties() {
-    return { hass: {}, _config: {}, _draft: { state: true }, _heatSource: { state: true }, _systemBusy: { state: true }, _systemError: { state: true }, _targetBusy: { state: true }, _editingTarget: { state: true }, _rateBusy: { state: true }, _rateError: { state: true }, _actionError: { state: true }, _saving: { state: true }, _saveError: { state: true } };
+    return { hass: {}, _config: {}, _draft: { state: true }, _heatSource: { state: true }, _systemBusy: { state: true }, _systemError: { state: true }, _targetBusy: { state: true }, _editingTarget: { state: true }, _rateBusy: { state: true }, _rateError: { state: true }, _actionError: { state: true }, _saving: { state: true }, _saveError: { state: true }, _tripPending: { state: true }, _tripError: { state: true } };
   }
 
   static getConfigElement() {
@@ -135,6 +138,7 @@ class ClimadoCard extends LitElement {
   setConfig(config) {
     if (!config.entity) throw new Error("Set 'entity' to a Climado entity");
     this._config = config;
+    this._tripPending = this._tripError = null;
     this._draft = this._draftEntry = this._revision = null;
     this._saving = this._saveError = this._actionError = null;
     this._awaitingPlan = null;
@@ -150,7 +154,7 @@ class ClimadoCard extends LitElement {
   }
 
   getCardSize() {
-    return 6;
+    return 9;
   }
 
   connectedCallback() {
@@ -194,6 +198,9 @@ class ClimadoCard extends LitElement {
 
   // ---- entity discovery ----
   _entities() {
+    // Reuse discovery only while rendering synchronously. Recheck the live
+    // registry on every click, including after a device or entry was changed.
+    if (this._renderEntities) return this._renderEntities;
     const reg = this.hass.entities || {};
     const anchor = reg[this._config.entity];
     const device = anchor?.device_id;
@@ -209,7 +216,9 @@ class ClimadoCard extends LitElement {
         || (!modern && !r.key && legacy?.test(r.id))));
       if (matches.length === 1) found[role] = matches[0].id;
     }
-    found.entry_id = this._attr(found.effective_mode, "system_control")?.entry_id;
+    const entry = this._attr(found.effective_mode, "system_control")?.entry_id;
+    const registryEntry = reg[found.effective_mode]?.config_entry_id || anchor.config_entry_id;
+    if (!registryEntry || registryEntry === entry) found.entry_id = entry;
     return found;
   }
 
@@ -259,7 +268,6 @@ class ClimadoCard extends LitElement {
     const price = this._attr(e.tier, "electricity_price");
     if (!e.electricity_plan && !price) return html``;
     const selected = this._state(e.electricity_plan)?.state || this._attr(e.tier, "electricity_plan");
-    const value = price?.status === "ready" ? numericValue(price.per_kwh) : null;
     return html`<div class="electricity-plan">
       ${e.electricity_plan ? html`<div class="segments rate-segments" role="group" aria-label="Electricity plan">
         ${["ULO", "TOU"].map(plan => html`<button class="segment ${selected === plan ? "selected" : ""}"
@@ -268,23 +276,29 @@ class ClimadoCard extends LitElement {
           ?disabled=${!this._available(e.electricity_plan) || this._rateBusy || !!this._attr(e.effective_mode, "auto_fuel")?.phase}
           @click=${() => this._setElectricityPlan(e, plan)}>${plan}</button>`)}
       </div>` : ""}
-      <div class="energy-price"><strong>${value === null ? "Unavailable" : `${(value * 100).toFixed(1)}¢/kWh`}</strong>
-        <span>Energy only · CAD</span></div>
-    </div>${this._rateError ? html`<div class="system-error" role="alert">${this._rateError}</div>` : ""}`;
+      <span class="energy-price">Energy only · CAD</span>
+    </div>`;
+  }
+
+  _numberLimits(entity, role) {
+    return ["min", "max", "step"].map((key, i) => numericValue(this._attr(entity, key)) ?? NUMBER_LIMITS[role][i]);
   }
 
   async _setHeatingTarget(entity, input, role = this._attr(entity, "climado_key")) {
-    if (this._targetBusy || !["heat_home", "heat_sleep", "heat_away", "heat_vacation", "heat_prearrival"].includes(role)
-      || this._entities()[role] !== entity) return;
+    if (this._targetBusy || !Object.hasOwn(NUMBER_LIMITS, role) || !entity || this._entities()[role] !== entity) return;
+    const setting = ["heat_prearrival", "prearrival_target", "prearrival_lead_minutes"].includes(role);
+    const name = setting ? "Heading Home setting" : "Heating target";
+    const observed = () => {
+      const state = this._state(entity)?.state;
+      return setting ? String(numericValue(state) ?? "") : state || "";
+    };
     const value = input.value.trim() === "" ? NaN : Number(input.value);
-    const min = numericValue(this._attr(entity, "min")) ?? 10;
-    const max = numericValue(this._attr(entity, "max")) ?? 28;
-    const step = numericValue(this._attr(entity, "step")) ?? 0.5;
+    const [min, max, step] = this._numberLimits(entity, role);
     const steps = (value - min) / step;
     if (!this._available(entity) || !Number.isFinite(value) || value < min || value > max
         || step <= 0 || Math.abs(steps - Math.round(steps)) > 1e-6) {
-      input.value = this._state(entity)?.state || "";
-      this._systemError = "Heating target is outside the supported range";
+      input.value = observed();
+      this._systemError = `${name} is outside the supported range`;
       return;
     }
     this._targetBusy = true;
@@ -292,12 +306,12 @@ class ClimadoCard extends LitElement {
       await this.hass.callService("number", "set_value", { entity_id: entity, value });
       this._systemError = null;
     } catch (err) {
-      input.value = this._state(entity)?.state || "";
-      this._systemError = err?.message || "Heating target could not be saved";
+      input.value = observed();
+      this._systemError = err?.message || `${name} could not be saved`;
     } finally {
       // Lit remembers the last property it assigned. Explicitly restore the
       // observed value while HA has yet to publish a successful number write.
-      if (this._entities()[role] === entity) input.value = this._state(entity)?.state || "";
+      if (this._entities()[role] === entity) input.value = observed();
       this._editingTarget = null;
       this._targetBusy = false;
     }
@@ -547,18 +561,26 @@ class ClimadoCard extends LitElement {
   // ---- render ----
   render() {
     if (!this.hass || !this._config) return html``;
-    const e = this._entities();
+    this._renderEntities = this._entities();
+    try {
+      return this._renderCard(this._renderEntities);
+    } finally {
+      this._renderEntities = null;
+    }
+  }
+
+  _renderCard(e) {
     if (!e.mode) {
       return html`<ha-card
         ><div class="pad">Climado entity not found: ${this._config.entity}</div></ha-card
       >`;
     }
+    this._syncTrip(e);
     const draftSource = this._syncDraft(e);
 
     const a = (k) => this._attr(e.effective_mode, k);
     const modeReady = this._available(e.mode);
     const effectiveReady = this._available(e.effective_mode);
-    const controlsReady = modeReady && effectiveReady;
     const electricityPlan = this._attr(e.tier, "electricity_plan") || "ULO";
     const editor = !!draftSource && this._draftEntry === draftSource.entry;
     const conflict = editor && !this._saving && this._revision !== draftSource.revision;
@@ -570,18 +592,13 @@ class ClimadoCard extends LitElement {
     const tierId = this._tierId(e, tier);
     const rateProfile = this._rateProfile(e);
     const presence = cleanValue(this._state(e.presence)?.state);
-    const mainT = numericValue(a("main_temp"));
-    const bedT = numericValue(a("bedroom_temp"));
     const roomReadings = a("room_readings");
     const feedback = a("thermostat_feedback");
     const localFeedback = feedback?.source === "local" && feedback.fresh;
-    const hvac = cleanValue(localFeedback ? feedback.hvac_action : a("hvac_action"));
-    const cooling = hvac === "cooling";
     const heating = (localFeedback ? feedback.hvac_mode : a("hvac_mode")) === "heat";
     const regulating = cleanValue(a("regulating"));
     const enableReady = this._available(e.enable);
     const vacationReady = this._available(e.vacation);
-    const prearrivalReady = this._canHeadHome(e);
     const windowsReady = this._available(e.windows);
     const windowsOn = windowsReady && this._state(e.windows)?.state === "on";
     const autoWindows = a("auto_windows");
@@ -593,13 +610,12 @@ class ClimadoCard extends LitElement {
     const holdActive = a("manual_hold_active");
     const holdUntil = holdActive ? a("manual_hold_until") : null;
     const holdVal = a("manual_hold_value");
-    const holdTemp = Array.isArray(holdVal) && holdVal[0] === "temp" ? numericValue(holdVal[1]) : null;
+    const holdTemp = eff === "manual_hold" && holdActive && Array.isArray(holdVal) && holdVal[0] === "temp" ? numericValue(holdVal[1]) : null;
     const nextT = a("next_transition");
     const overrideUntil = cleanValue(a("manual_override_until"));
     const unavailable = !effectiveReady;
     const off = eff === "disabled" || (enableReady && !enableOn);
     const dirty = this._dirty();
-    const canResume = !!(holdUntil || preUntil || a("command_error"));
     const restoring = a("windows_restoring") === true;
     const restoration = a("windows_restoration");
     const localRestoreTarget = restoring && ["paused", "starting"].includes(restoration?.phase)
@@ -618,185 +634,186 @@ class ClimadoCard extends LitElement {
     const controlLabel = mode === "auto"
       ? "Auto control"
       : `Override: ${this._humanMode(mode)}${timedOverride ? ` until ${this._fmt(overrideUntil)}` : ""}`;
-    const hvacInfo = this._hvacInfo(hvac);
-    const running = a("running_source");
-    const selected = a("selected_source");
-    // HomeKit heating/idle is not evidence of which fuel is running.
-    const equipmentLabel = localFeedback ? hvacInfo.label : running && running !== "unknown" ? this._fuelLabel(running) : hvacInfo.label;
+    const system = this._systemState(e);
+    const automatic = a("auto_fuel");
+    const device = this.hass.devices?.[this.hass.entities?.[e.mode]?.device_id];
+    const zone = (device?.name_by_user || device?.name || "").replace(/^Climado\s+/i, "");
+    const paused = a("windows_open") || restoring;
+    const routine = reason?.startsWith("home/tier:") || ["manual_away", "away", "vacation",
+      "manual_sleep", "pre_arrival", "pre_arrival_heat"].includes(reason);
+    const messages = [this._actionError, this._systemError, this._tripError, this._rateError,
+      editor && this._saveError, a("command_error"), a("windows_error"), system?.error,
+      automatic?.error, a("fuel_discovery_error")].filter(Boolean);
+    const commandPending = a("command_pending") || a("windows_pending") || a("release_pending");
+    const windowMessage = autoWindows?.enabled ? this._windowStatus(autoWindows, a("windows_manual"), a("windows_automatic")) : "";
+    const monitoring = autoWindows?.status === "monitoring" && !windowsOn && !paused;
     const advisory = this._state(e.fuel_recommendation)?.attributes;
-    const commandPending = a("command_pending") === true || a("windows_pending") === true;
-    const commandError = a("command_error") || a("windows_error");
+    const advisoryWarning = advisory && !["ready", "disabled"].includes(advisory.status);
+    const reported = numericValue(a("thermostat_target"));
+    const showResume = resumeReady && (holdActive || a("command_error") || (preUntil && !a("prearrival_started_at")));
+    const rateChange = this._attr(e.tier, "next_rate_change");
+    const nextComfort = nextT?.at && ["Sleep", "Day", "Pre-cool"].includes(nextT.label)
+      && !preUntil && !holdUntil && !off && !paused && mode === "auto" && eff === "home";
 
     return html`
       <ha-card class="${off ? "off" : ""} ${unavailable ? "unavailable" : ""}">
         <div class="head">
-          <div>
-            <div class="mode">${title}</div>
-            <div class="reason">
-              <span class="dot ${cooling ? "cool" : ""}"></span>${subtitle}
+          <ha-icon icon="mdi:home-outline"></ha-icon>
+          ${zone ? html`<strong class="zone">${zone}</strong>` : ""}
+          ${zone && eff === "pre_arrival" && a("prearrival_active") ? "" : html`<div class="mode">${title}</div>`}
+          <time>${this._fmt(Date.now())}</time>
+        </div>
+
+        ${this._renderTemperatures(e, unavailable, regulating, roomReadings, feedback, zone,
+          unavailable ? null : bigTemp, bigLabel)}
+        ${unavailable ? "" : this._renderEquipment(e, system, automatic, feedback)}
+        ${unavailable || !routine ? html`<div class="reason">${subtitle}</div>` : ""}
+        ${timedOverride || (mode !== "auto" && mode !== eff) ? html`<div class="control-note">${controlLabel}</div>` : ""}
+        ${nextComfort ? html`<div class="next">${this._nextText(nextT)}</div>` : ""}
+        ${holdUntil ? html`<div class="control-note">${eff === "thermostat_preset" ? "Thermostat" : "Hold"} until ${this._fmt(holdUntil, true)}</div>` : ""}
+
+        <div class="alerts">
+          ${this.hass.connected === false ? html`<div role="alert" class="system-error">Disconnected from Home Assistant. Readings may be out of date.</div>` : ""}
+          ${[...new Set(messages)].map(message => html`<div class="system-error" role="alert">${message}</div>`)}
+          ${(a("heating_alerts")?.issues || []).map(issue => html`<div class="heating-alert" role="alert"><ha-icon icon="mdi:alert-outline"></ha-icon><span>${issue.message}</span></div>`)}
+          ${a("heating_alerts")?.monitoring === "unavailable" ? html`<div class="warning">Heating monitoring unavailable. Indoor readings are missing or stale.</div>` : ""}
+          ${a("presence_configured") === false ? html`<div class="warning">Add presence or occupancy sensors for automatic Away.</div>` : ""}
+          ${commandPending && !a("command_error") && !a("windows_error")
+            ? html`<div class="notice" role="status">${feedback?.target_confirmed_locally ? "Target confirmed locally; syncing Ecobee"
+              : a("release_pending") ? "Waiting for the thermostat to release the hold" : "Waiting for thermostat confirmation"}</div>` : ""}
+          ${(a("command_pending") || a("command_error")) && reported !== null && reported !== bigTemp
+            ? html`<div class="notice">Thermostat reports ${this._temp(reported)}</div>` : ""}
+          ${a("target_limited") ? html`<div class="warning">Requested ${this._temp(a("desired_target"))} · Thermostat limit ${this._temp(target)}</div>` : ""}
+          ${showLocalTarget ? html`<div class="notice">Target reported locally; Ecobee confirmation pending</div>` : ""}
+          ${restoring && restoration?.mode === "heat" && ["gas", "heat_pump"].includes(restoration.heat_source)
+            ? html`<div class="notice">${restoration.phase === "pausing" ? "Will restore" : "Restoring"} ${this._fuelLabel(restoration.heat_source)} · awaiting Ecobee confirmation</div>` : ""}
+          ${windowMessage && !monitoring ? html`<div class="warning" role="status">${windowMessage}</div>` : ""}
+          ${this._renderSystemStatus(e, system, automatic, feedback)}
+          ${advisoryWarning ? this._renderFuelAdvisory(advisory) : ""}
+          ${conflict ? html`<div class="system-error" role="alert">Schedule changed. Reset to load the latest hours before editing again.</div>` : ""}
+          ${editor && this._awaitingPlan && !conflict ? html`<div class="notice">Waiting for Home Assistant to report the saved plan.</div>` : ""}
+        </div>
+
+        ${effectiveReady ? this._renderTrip(e, eff, bigTemp) : ""}
+        ${showResume ? html`<button class="action ghost resume" @click=${() => this._press(e.resume, "resume")}>
+          <ha-icon icon="mdi:restart"></ha-icon>Resume${preUntil ? " and clear overrides" : ""}</button>` : ""}
+
+        <div class="modes" role="group" aria-label="Comfort mode">
+          ${MODES.map(m => html`<button class="modebtn ${modeReady && mode === m ? "sel" : ""}"
+            aria-pressed=${modeReady && mode === m} ?disabled=${!modeReady}
+            @click=${() => this._setMode(e, m)}>
+            <ha-icon .icon=${MODE_ICON[m]}></ha-icon><span>${m}</span>
+          </button>`)}
+        </div>
+        ${this._renderTripSettings(e)}
+
+        <details class="rate-settings">
+          <summary>${this._rateSummary(e, tier, tierId, electricityPlan)}
+            ${dirty && editor ? html`<span class="unsaved">Unsaved changes</span>` : ""}
+          </summary>
+          <div class="section-body">
+            <div class="grid-title">
+              <span class="grid-main">Rate plan</span>
+              <span class="hint">${editor ? "Tap an hour to change tier" : this._profileLabel(rateProfile)}</span>
             </div>
-            <div class="control-note">${controlLabel}</div>
-            ${this._actionError ? html`<div class="system-error" role="alert">${this._actionError}</div>` : ""}
-            ${a("presence_configured") === false ? html`<div class="control-note">Add presence or occupancy sensors for automatic Away.</div>` : ""}
-            ${commandError
-              ? html`<div class="system-error" role="alert">${commandError}</div>`
-              : commandPending
-                ? html`<div class="control-note">${feedback?.target_confirmed_locally ? "Target confirmed locally; syncing Ecobee" : "Waiting for thermostat confirmation"}</div>`
-                : ""}
-          </div>
-          <div class="temps">
-            <div class="target">${this._temp(bigTemp)}</div>
-            <div class="tlabel">${bigLabel}</div>
-          </div>
-        </div>
-
-        ${showLocalTarget ? html`<div class="control-note">Target reported locally; Ecobee confirmation pending</div>` : ""}
-
-        ${(a("heating_alerts")?.issues || []).map(issue => html`<div class="heating-alert" role="alert"><ha-icon icon="mdi:alert-outline"></ha-icon><span>${issue.message}</span></div>`)}
-        ${a("heating_alerts")?.monitoring === "unavailable" ? html`<div class="control-note">Heating monitoring unavailable: indoor readings are missing or stale</div>` : ""}
-
-        <div class="rooms">
-          ${mainT != null || roomReadings?.main?.entity_id
-            ? html`<div class="room ${regulating === "main" ? "reg" : ""}">
-                <span class="rval">${this._temp(mainT)}</span><span class="rlbl">Main floor</span>
-                ${this._roomStatus(roomReadings?.main)}
-              </div>`
-            : ""}
-          ${bedT != null || roomReadings?.bedroom?.entity_id
-            ? html`<div class="room ${regulating === "bedroom" ? "reg" : ""}">
-                <span class="rval">${this._temp(bedT)}</span><span class="rlbl">Bedroom</span>
-                ${this._roomStatus(roomReadings?.bedroom)}
-              </div>`
-            : ""}
-          <div class="room">
-            <span class="rval ${hvacInfo.active ? "cooling" : ""}">${equipmentLabel}</span>
-            <span class="rlbl">${heating ? a("fuel_control") === "ulo" ? "ULO fuel control" : "Manual fuel" : a("hvac_mode") && a("hvac_mode") !== "cool" ? "HVAC" : "AC"}</span>
-          </div>
-        </div>
-
-        ${restoring && restoration?.mode === "heat" && ["gas", "heat_pump"].includes(restoration.heat_source)
-          ? html`<div class="control-note">${restoration.phase === "pausing" ? "Will restore" : "Restoring"} ${this._fuelLabel(restoration.heat_source)} · awaiting Ecobee confirmation</div>`
-          : heating && feedback?.mode_disagreement
-          ? html`<div class="control-note">Heating source: waiting for Ecobee confirmation</div>`
-          : heating && selected
-          ? html`<div class="control-note">Selected: ${this._fuelLabel(selected)} · ${a("fuel_control") === "ulo" ? "ULO fuel control" : "Manual fuel selection"}</div>`
-          : ""}
-        ${this._renderFuelAdvisory(advisory)}
-
-        ${this._renderSystemControls(e)}
-        ${this._renderHeatingTargets(e)}
-
-        ${nextT && nextT.at
-          ? html`<div class="next">${this._nextText(nextT)}</div>`
-          : ""}
-
-        <div class="chips">
-          ${tier || tierId
-            ? html`<span class="chip" style="--c:${TIERS[tierId]?.color || "#999"}">
-                ${TIERS[tierId]?.name || tier}
-              </span>`
-            : html`<span class="chip muted">Rate tier unavailable</span>`}
-          ${presence
-            ? html`<span class="chip ${presence === "occupied" ? "ok" : "warn"}">${presence}</span>`
-            : html`<span class="chip muted">Presence unavailable</span>`}
-          ${preUntil
-            ? html`<span class="chip pre">${heating ? "preheat" : "pre-cool"} → ${this._fmt(preUntil)}</span>`
-            : ""}
-          ${holdUntil
-            ? html`<span class="chip hold">${eff === "thermostat_preset" ? "Thermostat until" : "hold →"} ${this._fmt(holdUntil)}</span>`
-            : ""}
-        </div>
-
-        <div class="modes">
-          ${MODES.map(
-            (m) => html`<button
-              class="modebtn ${mode === m ? "sel" : ""}"
-              ?disabled=${!modeReady}
-              @click=${() => this._setMode(e, m)}
-            >
-              <ha-icon .icon=${MODE_ICON[m]}></ha-icon><span>${m}</span>
-            </button>`
-          )}
-        </div>
-
-        <div class="row">
-          ${e.windows ? html`<label class="tgl">
-            <ha-switch
-              aria-label="${windowsLabel}"
-              .checked=${windowsOn}
-              .disabled=${!windowsReady}
-              @change=${event => this._toggle(e.windows, "windows", event.currentTarget)}
-            ></ha-switch>
-            ${windowsLabel}
-          </label>` : ""}
-          <label class="tgl">
-            <ha-switch
-              .checked=${enableOn}
-              .disabled=${!enableReady}
-              @change=${event => this._toggle(e.enable, "enable", event.currentTarget)}
-            ></ha-switch>
-            Climado control
-          </label>
-          <label class="tgl">
-            <ha-switch
-              .checked=${vacOn}
-              .disabled=${!vacationReady}
-              @change=${event => this._toggle(e.vacation, "vacation", event.currentTarget)}
-            ></ha-switch>
-            Vacation
-          </label>
-        </div>
-
-        ${autoWindows?.enabled ? html`
-          <div class="control-note" role="status">
-            ${this._windowStatus(autoWindows, a("windows_manual"), a("windows_automatic"))}
-          </div>
-        ` : ""}
-
-        <div class="row">
-          <button class="action ${a("prearrival_active") === true ? "" : "ghost"}" ?disabled=${!prearrivalReady}
-            aria-label="Heading home" title=${a("prearrival_active") === true ? "Heading home is active" : prearrivalReady ? "Start pre-arrival comfort" : "Available while Away or Vacation"}
-            @click=${() => this._headingHome(e)}>
-            <ha-icon icon="mdi:home-clock"></ha-icon><span>Heading home</span>
-          </button>
-          <button class="action ghost" ?disabled=${!resumeReady || !canResume} @click=${() => this._press(e.resume, "resume")}>
-            <ha-icon icon="mdi:restart"></ha-icon><span>Resume</span>
-          </button>
-        </div>
-
-        <div class="grid-title">
-          <span class="grid-main">Rate plan</span>
-          <span class="hint">${editor ? "tap an hour to change tier" : this._profileLabel(rateProfile)}</span>
-          ${dirty && editor ? html`<span class="unsaved">Unsaved changes</span>` : ""}
-        </div>
-        ${this._renderElectricityPlan(e)}
-        ${conflict ? html`<div class="system-error" role="alert">Schedule changed. Reset to load the latest hours before editing again.</div>` : ""}
-        ${editor && this._saveError ? html`<div class="system-error" role="alert">${this._saveError}</div>` : ""}
-        ${editor && this._awaitingPlan && !conflict ? html`<div class="control-note">Waiting for Home Assistant to report the saved plan.</div>` : ""}
-        ${editor
-          ? html`${this._grid("weekday", "Weekday", true)} ${this._grid("weekend", "Weekend / holiday", true)}`
-          : this._grid(rateProfile, this._profileLabel(rateProfile), false)}
-
-        <div class="legend">
-          ${Object.entries(TIERS).filter(([id]) => electricityPlan !== "TOU" || id !== "ultra_low").map(
-            ([id, t]) =>
-              html`<span class="lg"><i style="background:${t.color}"></i>${t.name}</span>`
-          )}
-        </div>
-
-        ${editor
-          ? html`<div class="row">
+            ${this._renderElectricityPlan(e)}
+            ${editor
+              ? html`${this._grid("weekday", "Weekday", true)} ${this._grid("weekend", "Weekend / holiday", true)}`
+              : this._grid(rateProfile, this._profileLabel(rateProfile), false)}
+            <div class="legend">
+              ${Object.entries(TIERS).filter(([id]) => electricityPlan !== "TOU" || id !== "ultra_low").map(
+                ([id, t]) => html`<span class="lg"><i style="background:${t.color}"></i>${t.name}</span>`)}
+            </div>
+            ${editor ? html`<div class="row">
               <button class="action" ?disabled=${!this._canSave(e, draftSource)} @click=${() => this._save()}>
                 <ha-icon icon="mdi:content-save"></ha-icon><span>Save rate plan</span>
               </button>
               <button class="action ghost" ?disabled=${!!this._saving || (!dirty && !conflict)} @click=${() => this._initDraft(e)}>
                 <ha-icon icon="mdi:restore"></ha-icon><span>Reset</span>
               </button>
-            </div>`
-          : ""}
-      </ha-card>
-    `;
+            </div>` : ""}
+          </div>
+        </details>
+
+        <details class="equipment">
+          <summary><span>System &amp; equipment</span><span class="summary-value">${off ? "Control off"
+            : ({heat: "Heat", cool: "Cool", off: "Off"})[system?.hvac_mode ?? a("hvac_mode")] || ""}</span></summary>
+          <div class="section-body">
+            <div class="control-note">${controlLabel} · ${a("presence_configured") === false ? "Presence not configured"
+              : presence ? this._humanMode(presence) : "Presence unavailable"}</div>
+            ${routine ? html`<div class="control-note">${subtitle}</div>` : ""}
+            ${nextT?.at && !nextComfort && nextT.at !== rateChange?.at
+              ? html`<div class="next">${this._nextText(nextT)}</div>` : ""}
+            <div class="row switches">
+              <label class="tgl"><ha-switch aria-label="Climado control" .checked=${enableOn}
+                .disabled=${!enableReady} @change=${event => this._toggle(e.enable, "enable", event.currentTarget)}></ha-switch>
+                Climado control</label>
+              ${e.windows ? html`<label class="tgl"><ha-switch aria-label="${windowsLabel}" .checked=${windowsOn}
+                .disabled=${!windowsReady} @change=${event => this._toggle(e.windows, "windows", event.currentTarget)}></ha-switch>
+                ${windowsLabel}</label>` : ""}
+              <label class="tgl"><ha-switch aria-label="Vacation" .checked=${vacOn}
+                .disabled=${!vacationReady} @change=${event => this._toggle(e.vacation, "vacation", event.currentTarget)}></ha-switch>
+                Vacation</label>
+            </div>
+            ${monitoring ? html`<div class="control-note">${windowMessage}</div>` : ""}
+            ${this._renderSystemControls(e)}
+            ${feedback && !this._feedbackWarning(feedback) ? html`<div class="feedback-note">${this._feedbackNote(feedback)}</div>` : ""}
+            ${advisoryWarning ? "" : this._renderFuelAdvisory(advisory)}
+          </div>
+        </details>
+        ${this._renderHeatingTargets(e)}
+      </ha-card>`;
   }
+
+  _renderTemperatures(e, unavailable, regulating, rooms, feedback, zone, target, label) {
+    const key = regulating === "bedroom" ? "bedroom" : regulating === "thermostat" ? "thermostat" : "main";
+    const temps = {};
+    for (const room of ["main", "bedroom"]) {
+      const reading = rooms?.[room];
+      temps[room] = unavailable || (reading && reading.status !== "ready") ? null
+        : numericValue(this._attr(e.effective_mode, room + "_temp"));
+    }
+    const useThermostat = key === "thermostat" || (key === "main" && temps.main === null && !rooms?.main?.entity_id);
+    const current = useThermostat ? (unavailable ? null : this._thermostatReading(e, feedback)) : temps[key];
+    const caption = useThermostat ? "Thermostat now" : key === "bedroom" ? "Bedroom now"
+      : zone ? "Room now" : "Main floor now";
+    return html`<div class="measures">
+      <div class="room"><div class="rlbl">${caption}</div><span class="rval">${this._temp(current)}</span>
+        ${!useThermostat ? this._roomStatus(rooms?.[key]) : current === null && !unavailable
+          ? html`<span class="room-status">Reading unavailable</span>` : ""}</div>
+      <div class="temps"><div class="tlabel">${label}</div><div class="target">${this._temp(target)}</div></div>
+    </div><div class="rooms">${["main", "bedroom"].map(room =>
+      (!useThermostat && room === key) || (temps[room] === null && !rooms?.[room]?.entity_id) ? ""
+        : html`<span class="room">${room === "main" ? "Main floor" : "Bedroom"}
+          <span class="rval">${this._temp(temps[room])}</span> ${this._roomStatus(rooms?.[room])}</span>`)}
+    </div>`;
+  }
+
+  _thermostatReading(e, feedback) {
+    if (feedback?.fresh && numericValue(feedback.temperature) !== null) return numericValue(feedback.temperature);
+    const climate = this._state(e.climate);
+    const age = Date.now() - Date.parse(climate?.last_reported ?? climate?.last_updated);
+    const unit = climate?.attributes?.temperature_unit ?? this.hass.config?.unit_system?.temperature;
+    if (this._available(e.climate) && unit === "°C" && age >= 0 && age < 600000) {
+      return numericValue(climate.attributes.current_temperature);
+    }
+    return null;
+  }
+
+  _rateSummary(e, tier, tierId, plan) {
+    const available = this._available(e.tier);
+    const price = available && this._attr(e.tier, "electricity_price");
+    const value = price?.status === "ready" ? numericValue(price.per_kwh) : null;
+    const next = available && this._attr(e.tier, "next_rate_change");
+    const label = TIERS[next?.tier_id]?.name || next?.label;
+    return html`<span class="rate-summary">
+      <span><i class="dot" style="background:${TIERS[tierId]?.color || "var(--secondary-text-color)"}"></i>
+        ${available && tier ? `${plan} · ${TIERS[tierId]?.name || tier}` : "Rate tier unavailable"}</span>
+      <strong>${value === null ? "Price unavailable" : `${(value * 100).toFixed(1)}¢/kWh`}</strong>
+      ${label && Number.isFinite(Date.parse(next.at)) ? html`<span class="rate-next">${label} at ${this._fmt(next.at, true)}</span>` : ""}
+    </span>`;
+  }
+
 
   _tierId(e, name) {
     // Prefer the backend's canonical tier_id (v0.3.5+); fall back to matching
@@ -807,18 +824,206 @@ class ClimadoCard extends LitElement {
     return hit ? hit[0] : name;
   }
 
-  _canHeadHome(e) {
-    const a = key => this._attr(e.effective_mode, key);
-    return this._callable(e.prearrival) && this._available(e.effective_mode)
-      && ["away", "vacation"].includes(this._state(e.effective_mode)?.state)
-      && this._available(e.enable) && this._state(e.enable).state === "on"
-      && !a("prearrival_active") && !a("windows_open") && !a("windows_restoring")
-      && !a("auto_fuel")?.phase && !a("system_control")?.pending;
+  _duration(minutes) {
+    if (!Number.isFinite(minutes) || minutes < 0) return "—";
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return [hours ? `${hours} h` : "", rest || !hours ? `${rest} min` : ""].filter(Boolean).join(" ");
   }
 
-  async _headingHome(e) {
-    if (this._canHeadHome(e)) await this._press(e.prearrival, "prearrival");
+  _tripDefaults(e) {
+    const hvac = this._attr(e.effective_mode, "hvac_mode");
+    const heat = hvac === "heat";
+    const target = heat ? e.heat_prearrival : hvac === "cool" ? e.prearrival_target : null;
+    const temp = numericValue(this._state(target)?.state);
+    const lead = numericValue(this._state(e.prearrival_lead_minutes)?.state);
+    const summary = [temp !== null ? this._temp(temp) : "", lead !== null ? this._duration(lead) : ""]
+      .filter(Boolean).join(" · ");
+    return {heat, temp, lead, summary};
   }
+
+  _canHeadHome(e) {
+    const a = key => this._attr(e.effective_mode, key);
+    const lead = this._tripDefaults(e).lead;
+    return this.hass.connected !== false && !this._tripPending && !this._targetBusy
+      && this._callable(e.prearrival) && this._available(e.effective_mode)
+      && ["away", "vacation"].includes(this._state(e.effective_mode)?.state)
+      && this._available(e.enable) && this._state(e.enable).state === "on"
+      && (!e.prearrival_lead_minutes || (lead !== null && lead > 0))
+      && !a("prearrival_active") && !a("windows_open") && !a("windows_restoring")
+      && !a("auto_fuel")?.phase && !a("system_control")?.pending && !this._systemBusy;
+  }
+
+  _canChangeTrip(e, action, until) {
+    const a = key => this._attr(e.effective_mode, key);
+    const system = this._systemState(e);
+    const start = Date.parse(a("prearrival_started_at"));
+    const end = Date.parse(until);
+    const services = this.hass.services?.climado;
+    if (!system?.entry_id || this.hass.connected === false || this._tripPending
+        || a("prearrival_active") !== true || a("prearrival_until") !== until
+        || !(start < end && Date.now() < end)) return false;
+    if (action === "cancel") return !!services?.clear_pre_arrival;
+    return !!(action === "extend" && services?.extend_pre_arrival
+      && end - start <= 330 * 60000 && this._state(e.effective_mode).state === "pre_arrival"
+      && this._state(e.enable)?.state === "on" && !this._systemBusy
+      && !system.pending && !system.error && !a("windows_open") && !a("windows_restoring")
+      && !a("auto_fuel")?.phase && !a("thermostat_feedback")?.mode_disagreement);
+  }
+
+  _headingHome(e) {
+    return this._tripAction(e, "start");
+  }
+
+  async _tripAction(e, action, until) {
+    const live = this._entities();
+    if (e.effective_mode !== live.effective_mode || e.entry_id !== live.entry_id) return;
+    const start = action === "start";
+    if (start ? e.prearrival !== live.prearrival || !this._canHeadHome(live)
+              : !this._canChangeTrip(live, action, until)) return;
+    const request = this._tripPending = {
+      action, until, entity: e.effective_mode, entry: e.entry_id, sent: Date.now(),
+    };
+    this._tripError = null;
+    try {
+      if (start) {
+        await this.hass.callService("button", "press", {entity_id: live.prearrival});
+      } else {
+        const service = action === "extend" ? "extend_pre_arrival" : "clear_pre_arrival";
+        await this.hass.callService("climado", service, {entry_id: live.entry_id, expected_until: until});
+      }
+      // Wait for HA's state, including when the websocket response comes first.
+      this._syncTrip(this._entities());
+    } catch (err) {
+      if (this._tripPending === request) {
+        this._tripPending = null;
+        this._tripError = err?.message || "Home Assistant could not update Heading Home";
+      }
+    }
+  }
+
+  _syncTrip(e) {
+    const request = this._tripPending;
+    if (!request) return;
+    const a = key => this._attr(e.effective_mode, key);
+    if (request.entity !== e.effective_mode || request.entry !== e.entry_id) {
+      this._tripPending = null;
+      return;
+    }
+    const changed = request.action === "start"
+      ? a("prearrival_active") === true || !["away", "vacation"].includes(this._state(e.effective_mode)?.state)
+      : a("prearrival_until") !== request.until;
+    if (changed && this._available(e.effective_mode)) {
+      this._tripPending = null;
+    } else if (Date.now() - request.sent >= 30000) {
+      this._tripPending = null;
+      this._tripError = "No confirmation for Heading Home. Check the current trip before trying again.";
+    }
+  }
+
+  _tripResult(result, mode, target) {
+    const at = Date.parse(result?.at);
+    if (!Number.isFinite(at) || Date.now() - at >= 60 * 60000) return "";
+    const label = {expired: "Heading Home expired", cancelled: "Heading Home cancelled",
+      arrived: "Arrival detected", interrupted: "Heading Home ended"}[result.reason];
+    if (!label) return "";
+    const active = ["home", "sleep", "away", "vacation"].includes(mode);
+    const next = active ? ` Now ${this._humanMode(mode)}${target != null ? ` · ${this._temp(target)}` : ""}.` : "";
+    return html`<div class="trip-result" role="status">${label} at ${this._fmt(at)}.${next}</div>`;
+  }
+
+  _renderTrip(e, mode, target) {
+    const a = key => this._attr(e.effective_mode, key);
+    const {heat, lead, summary} = this._tripDefaults(e);
+    const active = a("prearrival_active") === true;
+    const until = a("prearrival_until");
+    const start = Date.parse(a("prearrival_started_at"));
+    const end = Date.parse(until);
+    const now = Date.now();
+    const action = heat ? "preheat" : a("hvac_mode") === "cool" ? "pre-cool" : "trip";
+    const waiting = this._tripPending;
+    const status = waiting ? html`<div class="control-note" role="status">Waiting for Heading Home confirmation…</div>` : "";
+    if (!active) {
+      const result = this._tripResult(a("prearrival_result"), mode, target);
+      if (!["away", "vacation"].includes(mode)) return html`${result}${status}`;
+      const ready = this._canHeadHome(e);
+      const hasDuration = lead !== null && lead > 0;
+      const preview = hasDuration ? this._fmt(now + lead * 60000, true) : "";
+      return html`<section class="trip trip-start" aria-label="Heading Home">
+        ${result}
+        <button class="action start-trip" ?disabled=${!ready} aria-label="Heading home"
+          aria-describedby="trip-preview" @click=${() => this._headingHome(e)}>
+          <ha-icon icon="mdi:home-clock"></ha-icon>
+          <span>Heading home${summary ? ` · ${summary}` : ""}</span>
+        </button>
+        <div class="trip-copy" id="trip-preview">${lead === 0
+          ? "Choose a duration in Heading Home settings first."
+          : !ready && !waiting ? "Heading Home is currently unavailable."
+          : a("presence_configured") === false ? "Without presence sensors, Auto resumes immediately."
+          : this._state(e.presence)?.state === "occupied" ? "Someone is already home. Auto will resume immediately."
+          : `${heat ? "Preheat" : "Pre-cool"} until arrival${preview ? ` or ${preview}` : ""}.${mode === "vacation" ? " This ends Vacation." : ""}`}</div>
+        ${status}
+      </section>`;
+    }
+    const left = Math.ceil((end - now) / 60000);
+    const remaining = !Number.isFinite(left) ? "Time unavailable" : left <= 0 ? "Ending…"
+      : `${this._duration(left)} left`;
+    const progress = start < end ? Math.max(0, Math.min(100, 100 * (now - start) / (end - start))) : null;
+    const away = numericValue(a("prearrival_away_target"));
+    const cap = end - start > 330 * 60000;
+    const time = this._fmt(end, true);
+    const focus = mode === "pre_arrival";
+    const desc = !Number.isFinite(end) ? "Waiting for a valid trip deadline."
+      : left <= 0 ? "Time is up. Waiting for Home Assistant to report the next mode."
+      : !focus ? `Timer ends at ${time}. The current mode takes priority.`
+      : away !== null ? `If still away at ${time}, the target returns to ${this._temp(away)}.`
+      : `Ends on arrival or at ${time}. Climado then follows your current settings.`;
+    return html`<section class="trip trip-active" aria-label="Heading home is active">
+      <div class="trip-head"><strong><ha-icon icon="mdi:home-clock"></ha-icon>Heading home</strong>
+        <span class="countdown" role="timer">${remaining}</span></div>
+      ${progress === null ? "" : html`<progress max="100" .value=${progress} aria-label="Heading Home time elapsed"></progress>
+        <div class="trip-ends"><span>${this._fmt(start, true)}</span><span>${time}</span></div>`}
+      <div class="trip-copy">${desc}</div>
+      <div class="row">
+        <button class="action extend-trip" ?disabled=${!this._canChangeTrip(e, "extend", until)}
+          @click=${() => this._tripAction(e, "extend", until)}>${cap ? "6 h limit" : "+30 min"}</button>
+        <button class="action ghost end-trip" ?disabled=${!this._canChangeTrip(e, "cancel", until)}
+          @click=${() => this._tripAction(e, "cancel", until)}>End ${action}</button>
+      </div>
+      ${status}
+    </section>`;
+  }
+
+  _renderTripSettings(e) {
+    const settings = [["heat_prearrival", "Heating target"], ["prearrival_target", "Cooling target"],
+      ["prearrival_lead_minutes", "Duration"]].filter(([key]) => e[key]);
+    if (!settings.length) return "";
+    const {summary} = this._tripDefaults(e);
+    return html`<details class="trip-settings">
+      <summary><span>Heading Home settings</span><span class="summary-value">${summary}</span></summary>
+      <div class="trip-inputs">${settings.map(([key, label]) => {
+        const entity = e[key];
+        const [min, max, step] = this._numberLimits(entity, key);
+        const value = numericValue(this._state(entity)?.state);
+        const count = Math.floor((max - min) / step) + 1;
+        const options = count > 0 && count <= 100 ? Array.from({length: count}, (_, i) => min + step * i) : [];
+        const duration = key === "prearrival_lead_minutes";
+        return html`<label>${label}
+          <select aria-label=${`${label} for future trips`}
+            ?disabled=${!this._available(entity) || !options.length || this._targetBusy || !!this._tripPending}
+            @change=${event => this._setHeatingTarget(entity, event.currentTarget, key)}>
+            ${options.includes(value) ? "" : html`<option value="" selected disabled>Unavailable</option>`}
+            ${options.map(v => html`<option value=${String(v)} .selected=${v === value}>
+              ${duration ? (v === 0 ? "Off" : this._duration(v)) : `${v} °C`}</option>`)}
+          </select>
+        </label>`;
+      })}</div>
+      <div class="control-note">${this._attr(e.effective_mode, "prearrival_active")
+        ? "Changes apply to the next trip. This trip keeps its original target and timer."
+        : "Duration applies to both heating and cooling. Start from Away or Vacation."}</div>
+    </details>`;
+  }
+
 
   _rateProfile(e) {
     const profile = this._state(e.tier)?.attributes?.profile;
@@ -869,9 +1074,6 @@ class ClimadoCard extends LitElement {
         && !system.error && !automatic?.error
         && !this._attr(e.effective_mode, "windows_open") && !this._attr(e.effective_mode, "windows_restoring")));
     const sourceReady = this._canChooseHeatSource(system);
-    const error = this._systemError || system.error;
-    const status = this._systemStatus(system);
-    const feedback = this._attr(e.effective_mode, "thermostat_feedback");
     return html`<section class="system-controls" aria-label="System controls">
       <div class="system-label">System mode</div>
       <div class="segments" role="group" aria-label="System mode">
@@ -895,13 +1097,39 @@ class ClimadoCard extends LitElement {
             <ha-icon .icon=${icon}></ha-icon><span>${label}</span>
           </button>`)}
       </div>
-      ${this._renderAutomaticSource(e, system, automatic, feedback)}
-      ${automatic?.missing_report ? html`<div class="control-note">${automatic.missing_report} · ${automatic.waiting_seconds}s${automatic.comfort_fallback ? " · Comfort fallback available" : ""}</div>` : ""}
-      ${automatic?.phase ? html`<div class="control-note">Turning off Automatic now can leave heating off. Verify the thermostat before restarting.</div>` : ""}
-      ${system.can_abandon ? html`<div class="control-note">Choose Off to cancel the failed window restoration.</div>` : ""}
       ${!system.source_available ? html`<div class="control-note">Heating source unavailable</div>` : ""}
-      ${automatic?.enabled || automatic?.error ? html`<div class="control-note" role="status">${automatic.reason}${automatic.enabled && automatic.outdoor_c !== null ? ` · Outside ${this._temp(automatic.outdoor_c)}` : ""}</div>` : ""}
-      ${!automatic?.enabled && (automatic?.error || system.error) && this.hass.services?.climado?.recover_fuel_automation ? html`
+      ${automatic?.enabled && !automatic.error && !automatic.missing_report && automatic.reason === "Keeping current heating source"
+        ? html`<div class="control-note">${automatic.reason}${automatic.outdoor_c != null ? ` · Outside ${this._temp(automatic.outdoor_c)}` : ""}</div>` : ""}
+      ${system.blocked_reason && !system.pending && !system.error && system.hvac_mode !== "off"
+        ? html`<div class="control-note">${system.blocked_reason}</div>` : ""}
+    </section>`;
+  }
+
+  _feedbackWarning(feedback) {
+    return feedback && (!feedback.fresh || feedback.mode_disagreement || feedback.refresh_error
+      || feedback.local_status === "unavailable_or_stale");
+  }
+
+  _renderSystemStatus(e, system, automatic, feedback) {
+    const status = system && this._systemStatus(system);
+    const request = this._systemBusy || system?.pending || system?.request;
+    const urgent = this._systemBusy || system?.pending || system?.error || system?.can_abandon || automatic?.phase;
+    const needsOff = urgent && this._canSetSystem(system, "off");
+    const caution = automatic?.enabled && automatic.reason && !automatic.error && !automatic.missing_report
+      && automatic.reason !== "Keeping current heating source";
+    return html`
+      ${this._feedbackWarning(feedback) ? html`<div class="feedback-note warning">${this._feedbackNote(feedback)}</div>` : ""}
+      ${feedback?.mode_disagreement ? html`<div class="warning">Local and cloud modes differ; comfort commands paused</div>` : ""}
+      ${feedback?.refresh_error ? html`<div class="warning">Status refresh delayed; no equipment command repeated</div>` : ""}
+      ${status && (request || system.hvac_mode === "off" || system.error || /unavailable|stale/i.test(status))
+        ? html`<div class="notice" role="status">${status}</div>` : ""}
+      ${automatic?.missing_report ? html`<div class="warning">${automatic.missing_report} · ${automatic.waiting_seconds}s${automatic.comfort_fallback ? " · Comfort fallback available" : ""}</div>` : ""}
+      ${caution && automatic.reason !== status ? html`<div class="notice">${automatic.reason}</div>` : ""}
+      ${automatic?.phase ? html`<div class="warning">Turning off Automatic now can leave heating off. Verify the thermostat before restarting.</div>` : ""}
+      ${system?.can_abandon ? html`<div class="warning">Choose Off to cancel the failed window restoration.</div>` : ""}
+      ${needsOff ? html`<button class="action ghost stop-now" @click=${() => this._setSystemMode(e, "off")}>
+        <ha-icon icon="mdi:power"></ha-icon>${system.can_abandon ? "Off · Cancel restoration" : "Turn system off"}</button>` : ""}
+      ${!automatic?.enabled && (automatic?.error || system?.error) && this.hass.services?.climado?.recover_fuel_automation ? html`
         <button class="action ghost recover-fuel" ?disabled=${this._systemBusy || !automatic?.recovery_ready}
           title=${automatic?.recovery_blocked_reason || "Validate current reports and restore Automatic"}
           @click=${() => this._recoverFuelAutomation(e)}>
@@ -909,44 +1137,57 @@ class ClimadoCard extends LitElement {
         </button>
         ${automatic?.recovery_blocked_reason ? html`<div class="control-note">${automatic.recovery_blocked_reason}</div>` : ""}
       ` : ""}
-      ${status ? html`<div class="control-note" role="status">${status}</div>` : ""}
-      ${feedback ? html`<div class="feedback-note">${this._feedbackNote(feedback)}</div>` : ""}
-      ${feedback?.mode_disagreement ? html`<div class="control-note">Local and cloud modes differ; comfort commands paused</div>` : ""}
-      ${feedback?.refresh_error ? html`<div class="control-note">Status refresh delayed; no equipment command repeated</div>` : ""}
-      ${error ? html`<div class="system-error" role="alert">${error}</div>` : ""}
-    </section>`;
+    `;
   }
 
-  _renderAutomaticSource(e, system, automatic, feedback) {
-    if (!automatic?.enabled) return html``;
+  _renderEquipment(e, system, automatic, feedback) {
     const a = key => this._attr(e.effective_mode, key);
-    const validSource = source => ["gas", "heat_pump"].includes(source);
-    let title = "Automatic · Source unconfirmed";
-    let detail = "Waiting for Ecobee confirmation";
-    let icon = "mdi:auto-mode";
+    const mode = feedback?.fresh && feedback.hvac_mode || system?.hvac_mode || a("hvac_mode");
+    const local = feedback?.source === "local" && feedback.fresh;
+    const stale = feedback?.fresh === false || this.hass.connected === false;
+    const action = stale ? null : local ? feedback.hvac_action : a("hvac_action");
+    const auto = automatic?.enabled;
+    const fuel = source => ["gas", "heat_pump"].includes(source);
+    const source = system ? system.heat_source : a("selected_source");
+    const heat = mode === "heat";
+    const locked = system?.pending || system?.source_available === false || feedback?.mode_disagreement || stale;
+    const confirmed = heat && !locked && fuel(source);
+    // A local HomeKit heating report alone cannot identify the active fuel.
+    // Use cloud stages only when fresh and consistent with the local action.
+    const running = a("running_source");
+    const cloudAge = Date.now() - Date.parse(a("thermostat_updated_at"));
+    const evidence = !stale && !feedback?.mode_disagreement && a("hvac_action") === "heating"
+      && (!local || (cloudAge >= 0 && cloudAge < 600000)) && action === "heating"
+      && (fuel(running) || running === "mixed");
+    const activity = evidence ? `${this._fuelLabel(running)} running` : this._hvacInfo(action).label;
+    const policy = auto ? "Automatic" : "Manual";
+    let choice = "";
     if (a("windows_open") || a("windows_restoring")) {
-      title = "Automatic paused";
-      detail = a("windows_restoring") ? "Restoring after windows pause" : "Windows open";
-    } else if (automatic.phase) {
-      title = validSource(automatic.target) ? `Switching to ${this._fuelLabel(automatic.target)}` : "Changing heating source";
-      detail = "Waiting for source confirmation";
-    } else if (system.hvac_mode === "off") {
-      title = "Automatic paused";
-      detail = "System off";
-    } else if (system.hvac_mode === "heat" && system.source_available && !system.pending
-      && !feedback?.mode_disagreement && validSource(system.heat_source)) {
-      title = `Automatic · ${this._fuelLabel(system.heat_source)}`;
-      const activity = feedback?.source === "local" && feedback.fresh ? feedback.hvac_action : a("hvac_action");
-      detail = `Selected source · ${this._hvacInfo(activity).label}`;
-      icon = system.heat_source === "gas" ? "mdi:fire" : "mdi:heat-pump";
+      choice = `${auto ? "Automatic paused · " : ""}${a("windows_restoring") ? "Restoring after windows pause" : "Windows open"}`;
+    } else if (automatic?.phase) {
+      choice = fuel(automatic.target) ? `Switching to ${this._fuelLabel(automatic.target)}` : "Changing heating source";
+    } else if (mode === "off") {
+      choice = auto ? "Automatic paused · System off" : "System off";
+    } else if (confirmed) {
+      choice = evidence && source === running ? `Selected · ${policy}` : `${this._fuelLabel(source)} selected · ${policy}`;
+    } else if (heat || auto) {
+      choice = `Source unconfirmed · ${auto ? policy : "Manual fuel"}`;
+    } else if (mode === "cool") {
+      choice = "Cool selected";
     }
-    return html`<div class="automatic-source" role="status" aria-label="Automatic heating source">
-      <ha-icon .icon=${icon}></ha-icon><div><strong>${title}</strong><span>${detail}</span></div>
+    const icon = ({heating: "mdi:fire", cooling: "mdi:snowflake", fan: "mdi:fan",
+      idle: "mdi:pause-circle-outline", off: "mdi:power"})[action] || "mdi:help-circle-outline";
+    return html`<div class="equipment-status ${auto ? "automatic-source" : ""}" role="status">
+      <span class="activity ${action === "heating" ? "hot" : action === "cooling" ? "cold" : ""}">
+        <ha-icon .icon=${icon}></ha-icon><span>${activity}</span>
+      </span>
+      ${choice ? html`<span class="source">${choice}</span>` : ""}
     </div>`;
   }
 
+
   _renderHeatingTargets(e) {
-    const targets = [["heat_home", "Home"], ["heat_sleep", "Sleep"], ["heat_away", "Away"], ["heat_vacation", "Vacation"], ["heat_prearrival", "Pre-arrival"]].filter(([key]) => e[key]);
+    const targets = [["heat_home", "Home"], ["heat_sleep", "Sleep"], ["heat_away", "Away"], ["heat_vacation", "Vacation"]].filter(([key]) => e[key]);
     if (!targets.length) return html``;
     const sleepEnabled = this._state(e.heat_sleep_enabled)?.state === "on";
     const mode = this._state(e.effective_mode)?.state;
@@ -965,7 +1206,7 @@ class ClimadoCard extends LitElement {
       && !a("windows_restoring") && !a("system_control")?.pending && !a("system_control")?.error
       && activeTarget !== null && reported !== null && Math.abs(activeTarget - reported) < 0.3;
     const activeKey = confirmed ? ({home: "heat_home", sleep: sleepEnabled ? "heat_sleep" : null,
-      away: "heat_away", vacation: "heat_vacation", pre_arrival: "heat_prearrival"})[mode] : null;
+      away: "heat_away", vacation: "heat_vacation"})[mode] : null;
     return html`<details class="heating-targets"><summary>Heating targets</summary>
       ${confirmed ? html`<div class="control-note" role="status">Active: ${this._humanMode(mode)} · ${this._temp(reported)}${mode === "sleep" && !sleepEnabled ? " · Ecobee" : ""}</div>`
         : heating ? html`<div class="control-note" role="status">Thermostat target · ${this._temp(reported)}</div>` : ""}
@@ -984,7 +1225,6 @@ class ClimadoCard extends LitElement {
         <span>Use Climado Sleep target</span>
       </label>` : ""}
       <div class="control-note">${sleepEnabled ? "Sleep: Climado temperature hold · Ecobee sensor selection" : "Sleep: Ecobee comfort setting"}</div>
-      ${this._systemError ? html`<div class="system-error" role="alert">${this._systemError}</div>` : ""}
     </details>`;
   }
 
@@ -1134,27 +1374,54 @@ class ClimadoCard extends LitElement {
     return `${next.label} ${relative} · ${time}`;
   }
 
-  _fmt(iso) {
-    try {
-      return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    } catch (e) {
-      return iso;
+  _zoneTime(options) {
+    const zone = this.hass?.config?.time_zone;
+    const key = JSON.stringify([zone, options]);
+    this._formats ??= new Map();
+    if (!this._formats.has(key)) {
+      let format;
+      try {
+        format = new Intl.DateTimeFormat([], {...options, timeZone: zone});
+      } catch {
+        format = new Intl.DateTimeFormat([], options);
+      }
+      this._formats.set(key, format);
     }
+    return this._formats.get(key);
+  }
+
+  _fmt(iso, showDay = false) {
+    const when = new Date(iso);
+    if (!Number.isFinite(when.getTime())) return "—";
+    const format = this._zoneTime({hour: "numeric", minute: "2-digit"});
+    if (showDay) {
+      const date = this._zoneTime({year: "numeric", month: "numeric", day: "numeric"});
+      if (date.format(when) !== date.format(Date.now())) {
+        return `${this._zoneTime({weekday: "short"}).format(when)} ${format.format(when)}`;
+      }
+    }
+    return format.format(when);
   }
 
   _grid(profile, label, editable = false) {
     const hours = editable ? this._draft[profile] : blocksToHours(this._backendPlan(this._entities())[profile]);
-    const nowHour = new Date().getHours();
+    const nowHour = Number(this._zoneTime({hour: "numeric", hourCycle: "h23", numberingSystem: "latn"}).format(Date.now()));
     return html`
       <div class="gwrap ${editable ? "editable" : ""}">
         <div class="glabel">${label}</div>
         <div class="bar">
           ${hours.map(
-            (tier, h) => html`<div
+            (tier, h) => editable ? html`<button type="button"
+              class="cell ${h === nowHour && profile === this._rateProfile(this._entities()) ? "now" : ""}"
+              style="--tier:${TIERS[tier]?.color}"
+              title="${h}:00 — ${TIERS[tier]?.name}"
+              aria-label=${`${label} ${h}:00, ${TIERS[tier]?.name}, change tier`}
+              @click=${() => this._paint(profile, h)}>
+              ${String(h).padStart(2, "0")}<small>${({ultra_low:"ULO", off_peak:"Off", mid_peak:"Mid", on_peak:"On"})[tier]}</small>
+            </button>` : html`<div
               class="cell ${h === nowHour ? "now" : ""}"
               style="background:${TIERS[tier]?.color}"
               title="${h}:00 — ${TIERS[tier]?.name}"
-              @click=${editable ? () => this._paint(profile, h) : undefined}
             ></div>`
           )}
         </div>
@@ -1166,34 +1433,25 @@ class ClimadoCard extends LitElement {
     return css`
       .heating-alert { display: flex; align-items: flex-start; gap: 8px; padding: 10px 0; border-top: 2px solid var(--warning-color, #b57600); font-size: 13px; overflow-wrap: anywhere; }
       .heating-alert ha-icon { flex: 0 0 24px; color: var(--warning-color, #b57600); }
-      .heating-targets summary { cursor: pointer; font-size: 14px; font-weight: 600; padding: 6px 0; }
       .target-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 10px 0; }
       .target-inputs label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 0; }
       .sleep-target-toggle { display: flex; align-items: center; gap: 10px; font-size: 14px; margin: 10px 0; }
       .sleep-target-toggle ha-switch { flex: 0 0 auto; }
-      .target-inputs input { box-sizing: border-box; width: 100%; min-width: 0; height: 40px; font: inherit; font-size: 16px; background: var(--card-background-color, white); color: var(--primary-text-color); border: 1px solid var(--divider-color); border-radius: 4px; padding: 6px; }
       .system-controls { padding: 12px 0; border-top: 1px solid var(--divider-color); border-bottom: 1px solid var(--divider-color); }
       .system-label { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
-      .automatic-source { display: flex; align-items: center; gap: 10px; margin: 4px 0 12px; }
-      .automatic-source ha-icon { flex: 0 0 24px; color: var(--primary-color); }
-      .automatic-source > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
-      .automatic-source strong { font-size: 14px; }
-      .automatic-source span { font-size: 12px; color: var(--secondary-text-color); }
       .recover-fuel { width: 100%; box-sizing: border-box; margin-top: 8px; }
       .recover-fuel span { min-width: 0; overflow-wrap: anywhere; }
       .segments { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; border: 1px solid var(--divider-color); border-radius: 6px; overflow: hidden; }
       .electricity-plan { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; }
       .rate-segments { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 132px; flex: 0 0 132px; margin: 0; }
       .rate-segments .segment { min-height: 38px; padding: 8px; }
-      .energy-price { display: flex; flex-direction: column; gap: 3px; margin-left: auto; text-align: right; }
-      .energy-price strong { font-size: 16px; }
-      .energy-price span { font-size: 12px; color: var(--secondary-text-color); }
+      .energy-price { margin-inline-start: auto; font-size: 12px; color: var(--muted); }
       .segment { min-width: 0; min-height: 64px; border: 0; border-right: 1px solid var(--divider-color); border-radius: 0; padding: 8px 4px; background: var(--card-background-color, white); color: var(--primary-text-color); font: inherit; font-size: 13px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer; }
       .segment:last-child { border-right: 0; }
       .segment ha-icon { --mdc-icon-size: 20px; width: 20px; height: 20px; }
       .segment span { overflow-wrap: anywhere; }
       .segment:disabled { cursor: default; color: var(--secondary-text-color); opacity: .65; }
-      .segment.selected, .segment.selected:disabled { background: var(--primary-color); color: var(--text-primary-color, white); opacity: 1; }
+      .segment.selected, .segment.selected:disabled { background: var(--accent); color: var(--surface); opacity: 1; }
       .segment:focus-visible { outline: 2px solid var(--primary-text-color); outline-offset: -3px; }
       .system-error { font-size: 13px; color: var(--error-color, #b71c1c); overflow-wrap: anywhere; margin-top: 6px; }
       .feedback-note { font-size: 12px; color: var(--secondary-text-color); overflow-wrap: anywhere; margin-top: 6px; }
@@ -1208,176 +1466,129 @@ class ClimadoCard extends LitElement {
       .fuel-costs span { color: var(--secondary-text-color); font-size: 13px; }
       .fuel-costs strong { font-size: 18px; }
       .fuel-result { margin-top: 8px; font-size: 14px; }
+      :host {
+        display: block;
+        container-type: inline-size;
+        --surface: var(--card-background-color, white);
+        --ink: var(--primary-text-color, #202529);
+        --muted: var(--secondary-text-color, #536067);
+        --line: var(--divider-color, #dbe1e4);
+        --accent: color-mix(in srgb, #008ca8 61%, var(--ink));
+        --tint: color-mix(in srgb, #00a4c3 10%, var(--surface));
+        --subtle: color-mix(in srgb, var(--ink) 5%, var(--surface));
+        --warm: color-mix(in srgb, #e07814 54%, var(--ink));
+        --warm-bg: color-mix(in srgb, #f49732 11%, var(--surface));
+      }
+      *, *::before { box-sizing: border-box; }
       ha-card {
-        padding: 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
+        display: block;
+        color: var(--ink);
+        background: var(--ha-card-background, var(--surface));
+        padding: 16px 18px 6px;
+        font-size: 14px;
+        line-height: 1.4;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
       }
-      .pad {
-        padding: 16px;
+      .pad { padding: 16px; }
+      .head, .equipment-status, .rooms, .trip-head, .trip-ends, .trip-head strong, .activity {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
       }
-      .head {
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 14px;
+      ha-icon { --mdc-icon-size: 19px; display: inline-flex; align-items: center; justify-content: center; }
+      .head { font-size: 16px; line-height: 1.25; gap: 7px; }
+      .head ha-icon { color: var(--accent); }
+      .head time { margin-inline-start: auto; color: var(--muted); font-size: 13px; }
+      .mode { font-weight: 600; }
+      .zone + .mode { color: var(--muted); font-size: 14px; font-weight: 500; border-inline-start: 1px solid var(--line); padding-inline-start: 8px; }
+      .measures { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); text-align: center; margin: 18px 0 7px; }
+      .temps { border-inline-start: 1px solid var(--line); }
+      .rlbl, .tlabel, .rooms, .reason, .control-note, .next, .trip-ends {
+        color: var(--muted); font-size: 13px;
       }
-      .mode {
-        font-size: 1.45em;
-        font-weight: 600;
-        text-transform: capitalize;
+      .measures .rval, .target {
+        font-size: clamp(32px, 12cqi, 46px);
+        font-weight: 550;
+        display: block;
         line-height: 1.15;
-        overflow-wrap: anywhere;
+        letter-spacing: -0.035em;
+        margin-top: 2px;
       }
-      .head > div:first-child { min-width: 0; flex: 1; }
-      .reason {
-        color: var(--secondary-text-color);
-        font-size: 0.85em;
+      .target { color: var(--accent); }
+      .rooms, .equipment-status { justify-content: center; gap: 4px 12px; }
+      .rooms:empty, .alerts:empty { display: none; }
+      .room-status { display: inline-block; color: var(--warm); font-weight: 600; }
+      .reason, .next { text-align: center; margin-block: 6px; }
+      .control-note, .feedback-note { margin-block: 5px; }
+      .equipment-status { color: var(--muted); margin: 11px 0; font-size: 13px; }
+      .activity { padding: 5px 10px; border-radius: 20px; background: var(--subtle); font-weight: 550; color: var(--ink); }
+      .activity ha-icon { --mdc-icon-size: 16px; }
+      .hot { background: var(--warm-bg); color: var(--warm); }
+      .cold { background: var(--tint); color: var(--accent); }
+      .alerts > * { margin: 7px 0; }
+      .warning, .notice, .system-error, .heating-alert, .trip-result {
+        font-size: 13px; line-height: 1.4; background: var(--subtle);
+        border-radius: 8px; padding: 9px 11px; color: var(--ink);
       }
-      .control-note {
-        color: var(--secondary-text-color);
-        font-size: 0.76em;
-        margin-top: 4px;
+      .warning, .heating-alert { color: var(--warm); background: var(--warm-bg); border: none; }
+      .system-error { border-inline-start: 3px solid var(--error-color, #c03727); background: color-mix(in srgb, #de3a29 9%, var(--surface)); }
+      .trip-result { background: var(--tint); margin-block: 10px; }
+      .trip .trip-result { background: transparent; margin: 0 0 9px; padding: 0; }
+      .trip { padding: 14px; border-radius: 14px; margin: 13px 0; background: var(--tint); }
+      .trip-head, .trip-ends { justify-content: space-between; }
+      .trip-head strong { font-size: 16px; }
+      .trip-head ha-icon, .countdown { color: var(--accent); }
+      .countdown { font-weight: 600; }
+      .trip-copy { font-size: 14px; margin: 10px 0; }
+      .trip-start .trip-copy { margin-bottom: 0; font-size: 13px; text-align: center; }
+      progress {
+        display: block; width: 100%; height: 6px; appearance: none; border-radius: 10px;
+        background: color-mix(in srgb, var(--accent) 18%, transparent);
+        border: none; overflow: hidden; margin: 14px 0 5px;
       }
-      ha-card.off {
-        opacity: 0.6;
-      }
-      ha-card.unavailable {
-        opacity: 0.78;
-      }
-      .temps {
-        text-align: right;
-        flex: 0 0 100px;
-        min-width: 0;
-      }
-      .target {
-        font-size: 1.9em;
-        font-weight: 600;
-        line-height: 1;
-      }
-      .tlabel {
-        color: var(--secondary-text-color);
-        font-size: 0.75em;
-        text-transform: uppercase;
-        letter-spacing: 0;
-        overflow-wrap: anywhere;
-      }
-      .reason {
-        display: flex;
-        align-items: center;
-        gap: 5px;
-      }
-      .dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: var(--disabled-text-color, #999);
-        display: inline-block;
-        flex: none;
-      }
-      .dot.cool {
-        background: #039be5;
-        box-shadow: 0 0 0 3px rgba(3, 155, 229, 0.25);
-      }
-      .rooms {
-        display: flex;
-        gap: 8px;
-      }
-      .room {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 1px;
-        padding: 8px 4px;
-        border-radius: 10px;
-        background: var(--secondary-background-color);
-      }
-      .room.reg {
-        outline: 2px solid var(--primary-color);
-      }
-      .room .rval {
-        font-size: 1.15em;
-        font-weight: 600;
-        line-height: 1.2;
-      }
-      .room .rval.cooling {
-        color: #039be5;
-      }
-      .room .rlbl {
-        font-size: 0.72em;
-        color: var(--secondary-text-color);
-      }
-      .next {
-        font-size: 0.82em;
-        color: var(--secondary-text-color);
-      }
-      .chips {
-        display: flex;
-        gap: 6px;
-        flex-wrap: wrap;
-      }
-      .chip {
-        border-radius: 12px;
-        padding: 2px 10px;
-        font-size: 0.8em;
-        color: #fff;
-        background: var(--c, #777);
-      }
-      .chip.ok {
-        background: #2e7d32;
-      }
-      .chip.warn {
-        background: #8d6e63;
-      }
-      .chip.muted {
-        background: var(--disabled-text-color, #999);
-      }
-      .chip.pre {
-        background: #1565c0;
-      }
-      .chip.hold {
-        background: #6a1b9a;
-      }
-      .modes {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 6px;
-      }
+      progress::-webkit-progress-bar { background: transparent; }
+      progress::-webkit-progress-value { border-radius: 10px; background: var(--accent); }
+      progress::-moz-progress-bar { border-radius: 10px; background: var(--accent); }
+      .modes { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 5px; margin: 13px 0; }
       .modebtn {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 4px;
-        min-height: 58px;
-        padding: 8px 4px;
-        border: 1px solid var(--divider-color);
-        border-radius: 10px;
-        background: var(--card-background-color);
-        color: var(--primary-text-color);
-        cursor: pointer;
-        text-transform: capitalize;
-        font-size: 0.8em;
+        display: flex; min-width: 0; flex-direction: column; align-items: center;
+        justify-content: center; gap: 4px; min-height: 58px; padding: 7px 1px;
+        border: 1px solid transparent; border-radius: 10px; background: var(--subtle);
+        color: var(--ink); cursor: pointer; text-transform: capitalize; font: inherit; font-size: 13px;
       }
-      .modebtn ha-icon {
-        --mdc-icon-size: 20px;
-        color: var(--secondary-text-color);
+      .modebtn ha-icon { --mdc-icon-size: 20px; color: var(--muted); }
+      .modebtn.sel { background: var(--tint); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+      .modebtn.sel ha-icon { color: currentColor; }
+      .modebtn:disabled, .action:disabled { opacity: .56; cursor: not-allowed; }
+      details { border-top: 1px solid var(--line); }
+      details[open] { padding-bottom: 12px; }
+      summary, .heating-targets summary {
+        display: flex; align-items: center; gap: 10px; cursor: pointer;
+        font-size: 14px; font-weight: 550; padding: 11px 0; min-height: 46px; list-style: none;
       }
-      .modebtn.sel {
-        border-color: var(--primary-color);
-        background: var(--primary-color);
-        color: var(--text-primary-color, #fff);
+      summary::-webkit-details-marker { display: none; }
+      summary::before {
+        content: ""; width: 8px; height: 8px; flex: none; border: solid var(--muted);
+        border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); margin-inline: 1px 4px;
       }
-      .modebtn.sel ha-icon {
-        color: currentColor;
+      details[open] > summary::before { transform: rotate(45deg); }
+      .summary-value { color: var(--muted); font-weight: 400; margin-inline-start: auto; font-size: 13px; text-align: end; }
+      .section-body { display: grid; gap: 9px; grid-template-columns: minmax(0,1fr); }
+      .section-body .control-note { margin: 0; }
+      .trip-inputs { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(118px,100%), 1fr)); gap: 9px; margin: 4px 0 10px; }
+      .trip-inputs label { font-size: 13px; display: grid; gap: 4px; }
+      .trip-inputs select, .target-inputs input {
+        min-width: 0; width: 100%; background: var(--surface); color: var(--ink);
+        height: 44px; border: 1px solid var(--line); border-radius: 8px; padding: 6px; font: inherit; font-size: 16px;
       }
-      .modebtn:disabled,
-      .action:disabled {
-        opacity: 0.45;
-        cursor: not-allowed;
-      }
+      .rate-summary { display: flex; flex-wrap: wrap; flex: 1; justify-content: space-between; align-items: baseline; gap: 3px 6px; }
+      .rate-summary strong { font-size: 15px; font-weight: 600; }
+      .dot { display: inline-block; border-radius: 50%; width: 9px; height: 9px; margin-inline-end: 3px; }
+      .rate-next { color: var(--muted); font-size: 13px; font-weight: 400; flex-basis: 100%; }
+      .unsaved { font-size: 12px; color: var(--warm); }
+      .switches label { min-height: 42px; }
+      .resume, .stop-now, .start-trip { width: 100%; }
+      :is(button, select, summary, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
       .row {
         display: flex;
         gap: 12px;
@@ -1425,14 +1636,6 @@ class ClimadoCard extends LitElement {
         color: var(--secondary-text-color);
         font-size: 0.8em;
       }
-      .grid-title .unsaved {
-        border-radius: 12px;
-        padding: 2px 8px;
-        background: rgba(249, 168, 37, 0.16);
-        color: #c17900;
-        font-size: 0.72em;
-        font-weight: 600;
-      }
       .gwrap {
         display: flex;
         align-items: center;
@@ -1455,9 +1658,15 @@ class ClimadoCard extends LitElement {
       .cell {
         border-right: 1px solid rgba(0, 0, 0, 0.12);
       }
-      .gwrap.editable .cell {
-        cursor: pointer;
+      .gwrap.editable { align-items: stretch; flex-direction: column; }
+      .gwrap.editable .glabel { width: auto; font-size: 13px; }
+      .editable .bar { grid-template-columns: repeat(6,minmax(0,1fr)); height: auto; gap: 4px; overflow: visible; }
+      .editable .cell {
+        cursor: pointer; border: none; border-top: 5px solid var(--tier);
+        background: var(--subtle); color: var(--ink); border-radius: 5px;
+        min-height: 48px; min-width: 0; padding: 2px; font: inherit; font-size: 14px;
       }
+      .editable .cell small { display: block; color: var(--muted); font-size: 11px; }
       .cell.now {
         box-shadow:
           inset 0 0 0 2px rgba(255, 255, 255, 0.85),
@@ -1481,34 +1690,30 @@ class ClimadoCard extends LitElement {
         border-radius: 3px;
         display: inline-block;
       }
-      @media (max-width: 520px) {
-        ha-card {
-          padding: 14px;
-        }
-        .head {
-          align-items: stretch;
-        }
-        .modes {
-          gap: 5px;
-        }
-        .modebtn {
-          min-height: 54px;
-          font-size: 0.72em;
-        }
-        .gwrap {
-          align-items: stretch;
-          flex-direction: column;
-          gap: 5px;
-        }
-        .glabel {
-          width: auto;
-        }
-        .row {
-          gap: 8px;
-        }
-        .action {
-          min-width: 135px;
-        }
+      .action { background: var(--accent); color: var(--surface); font-family: inherit; font-weight: 550; font-size: 14px; min-width: 0; }
+      .action.ghost { color: var(--accent); background: var(--surface); border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--surface)); }
+      .trip .row { gap: 8px; }
+      .rate-segments .segment { min-height: 44px; }
+      @container (max-width: 520px) {
+        ha-card { padding: 14px 14px 5px; }
+        .gwrap { align-items: stretch; flex-direction: column; gap: 5px; }
+        .glabel { width: auto; }
+        .row { gap: 8px; }
+        .modebtn { font-size: 12px; }
+      }
+      @container (max-width: 359px) {
+        ha-card { padding-inline: 11px; }
+        summary, .heating-targets summary { gap: 7px; font-size: 13px; }
+        .modes { gap: 3px; }
+        .modebtn { font-size: 11px; }
+        .trip { padding: 11px; }
+        .trip .action { padding: 8px 4px; font-size: 13px; }
+        .equipment-status { gap: 5px; font-size: 12px; }
+        .segment { font-size: 12px; }
+        .editable .bar { grid-template-columns: repeat(4,minmax(0,1fr)); }
+      }
+      @container (max-width: 408px) {
+        .trip-inputs label:last-child:nth-child(odd) { grid-column: 1/-1; }
       }
     `;
   }
@@ -1570,4 +1775,4 @@ window.customCards.push({
   documentation: "https://github.com/tvanbave/climado",
 });
 
-console.info("%c CLIMADO-CARD %c 0.4.0b13 ", "background:#1565c0;color:#fff", "");
+console.info("%c CLIMADO-CARD %c 0.4.0b14 ", "background:#1565c0;color:#fff", "");
